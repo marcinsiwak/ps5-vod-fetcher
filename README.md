@@ -162,12 +162,14 @@ New clips go into a **posting queue**, and **one Reel is published at each posti
 - **Order:** oldest VOD first; within a VOD, the highest-scoring clip first. A newer VOD's clips wait until the previous VOD is done.
 - **Expiry:** clips scoring under 7/10 that weren't posted within `POST_MAX_AGE_DAYS` (default 7) of the stream are skipped. Clips scoring 7+ never expire. `POST_MAX_AGE_DAYS=0` turns expiry off.
 - **Failures:** a failed upload uses up that posting time; the clip is retried at the next one, up to 3 times, then skipped.
+- **Instagram refuses the clip** (`ProcessingFailedError`, usually game music it won't take): the same posting time tries a re-encoded copy, then posts it **muted**. The log and `POSTED.txt` say which version went up. The API can't add music from Instagram's library; for that, post the clip by hand from the app.
 - **Spacing:** there are always at least 5 minutes between two Reels, including manual posts.
 - **See the plan:** `docker exec vod-fetcher /app/bin/ps5-vod-fetcher queue` lists every queued clip with its posting time and expiry.
 - **Skipping a clip:** delete its `.mp4`. To change the text, edit `caption` / `hashtags` in `clips.json` before its turn.
 - **Caption:** one short English reaction line that relates to the clip without describing it, then 3-5 hashtags (Instagram allows at most 5) with the game's name. `title` is only used for file names and `captions.md`.
 - **Post right away:** `docker exec vod-fetcher /app/bin/ps5-vod-fetcher post /data/clips/<vod>` posts that folder's next clip (best first); add `--all` for all of them, 5 minutes apart. Manual posts don't use up a scheduled posting time. On the PC, `./post.ps1 "clips\<vod>"` posts all (asks first; `-Yes` skips the question).
 - **Review first instead:** set `AUTO_POST=false` in `vod.env`. Then a folder joins the queue only once it has an `APPROVED` file (`touch /mnt/ssd/clips/<vod>/APPROVED`). Its place is still by stream date, and expiry still counts from the stream date.
+- **Post from the queue now:** `docker exec vod-fetcher /app/bin/ps5-vod-fetcher queue post` posts the next queued clip right away; `queue post 3` the next three, `queue post all` everything (5 minutes apart).
 - **Clear the queue:** `docker exec vod-fetcher /app/bin/ps5-vod-fetcher queue clear` drops every clip waiting now, so only VODs clipped from now on get posted. Cleared folders get `POSTED.txt`; delete it to put a folder back, or post single clips with `post <folder>`.
 - **Turn scheduled posting off:** `POST_TIMES=off` (post by hand only).
 
@@ -217,12 +219,14 @@ docker exec -it vod-fetcher /app/bin/ps5-vod-fetcher <command>
 |---|---|
 | `queue` | Shows what will be posted when: posting time, score, clip, the caption line, and when each clip under 7/10 expires. |
 | `queue clear` | Drops everything waiting, so only VODs clipped from now on get posted. Each cleared folder gets `POSTED.txt`; delete that file to put the folder back. |
+| `queue post [N\|all]` | Posts the next clip in the queue right now (or the next N, or all of them), in queue order and 5 minutes apart. The schedule then continues with what's left. |
 
 **Instagram**
 
 | Command | What it does |
 |---|---|
-| `ig-check` | Checks the Instagram token and prints the account (`@name`). |
+| `ig-check` | Checks the Instagram token, prints the account (`@name`) and how many of the 24-hour API posts are used. |
+| `ig-test <file.mp4>` | Uploads a clip to Instagram **without publishing** to see if it's accepted. `--safe` tries a re-encoded copy, `--mute` without sound. |
 | `post <clips folder>` | Posts that folder's next clip right away, best score first. It doesn't use up a scheduled slot. |
 | `post <clips folder> --all` | Posts all remaining clips in the folder, 5 minutes apart. |
 

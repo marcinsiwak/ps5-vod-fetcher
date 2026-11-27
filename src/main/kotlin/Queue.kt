@@ -92,7 +92,7 @@ private fun finishFolder(dir: File, pc: PostConfig, now: ZonedDateTime, cleared:
     val lines = readClips(dir).sortedByDescending { it.score }.map { c ->
         val rec = posted[c.file]
         val status = when {
-            rec?.mediaId != null -> "posted ${rec.permalink ?: rec.mediaId}"
+            rec?.mediaId != null -> "posted ${rec.permalink ?: rec.mediaId}" + (rec.audio?.let { " ($it)" } ?: "")
             !File(dir, c.file).exists() -> "deleted, not posted"
             gaveUp(dir, c) -> "failed $MAX_ATTEMPTS times: ${rec?.lastError}"
             QueueItem(dir, c, date).expiresAt(pc)?.isAfter(now) == false -> "expired (score ${c.score} < $NEVER_EXPIRE_SCORE, older than ${pc.maxAgeDays} days)"
@@ -132,6 +132,27 @@ fun postNext(ig: Instagram, pc: PostConfig) {
     }
     ig.postClip(next.dir, next.clip)
     postQueue(pc, finish = true) // close the folder right away if that was its last clip
+    logQueue(pc)
+}
+
+/**
+ * `queue post [N|all]`: posts the next [n] clips in queue order right now (5 minutes apart), without waiting
+ * for the posting times. The schedule carries on as usual with whatever is left.
+ */
+fun postFromQueue(ig: Instagram, pc: PostConfig, n: Int) {
+    try {
+        ig.account()
+    } catch (e: Exception) {
+        return log("Instagram: can't post, token problem (fix IG_ACCESS_TOKEN): ${e.message}")
+    }
+    var done = 0
+    while (done < n) {
+        val next = postQueue(pc, finish = true).firstOrNull() ?: break
+        ig.postClip(next.dir, next.clip)
+        postQueue(pc, finish = true) // close the folder right away if that was its last clip
+        done++
+    }
+    log(if (done == 0) "Queue: nothing to post" else "Queue: done, $done Reel(s) attempted")
     logQueue(pc)
 }
 

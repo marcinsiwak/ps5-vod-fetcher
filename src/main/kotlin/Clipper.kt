@@ -366,10 +366,10 @@ class Clipper(private val cfg: ClipConfig) {
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
             "-ss", c.startSec.toString(), "-i", video.path, "-t", (c.endSec - c.startSec).toString(),
             "-filter_complex", vf,
-            // Instagram Reels limits: H.264 4:2:0, ≤25 Mbps video, AAC ≤48 kHz / 128 kbps, moov atom first
+            // Instagram Reels limits: H.264 4:2:0, ≤25 Mbps video, stereo AAC ≤48 kHz / 128 kbps, moov atom first
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-maxrate", "20M", "-bufsize", "40M",
             "-pix_fmt", "yuv420p", "-fpsmax", "60",
-            "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-movflags", "+faststart", out.path,
+            "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2", "-movflags", "+faststart", out.path,
         )
         if (!ok) log("Clipper: ffmpeg failed rendering ${out.name}")
         return ok

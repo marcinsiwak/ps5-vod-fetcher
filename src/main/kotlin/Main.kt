@@ -268,11 +268,22 @@ fun command(args: Array<String>) {
     }
     // What gets posted when: ps5-vod-fetcher queue
     // Drop everything waiting, post only new VODs from now on: ps5-vod-fetcher queue clear
+    // Post the next N queued clips now instead of waiting for their time: ps5-vod-fetcher queue post [N|all]
     if (args.firstOrNull() == "queue") {
+        val usage = "Usage: queue | queue clear | queue post [N|all]"
         return when (args.getOrNull(1)) {
             null -> printQueue(PostConfig.fromEnv())
             "clear" -> clearQueue(PostConfig.fromEnv())
-            else -> error("Usage: queue | queue clear")
+            "post" -> {
+                val ig = Instagram.fromEnv() ?: error("Set IG_ACCESS_TOKEN first")
+                val n = when (val a = args.getOrNull(2)) {
+                    null -> 1
+                    "all" -> Int.MAX_VALUE
+                    else -> a.toIntOrNull()?.takeIf { it > 0 } ?: error(usage)
+                }
+                postFromQueue(ig, PostConfig.fromEnv(), n)
+            }
+            else -> error(usage)
         }
     }
     // Check the Instagram token: ps5-vod-fetcher ig-check
@@ -280,9 +291,22 @@ fun command(args: Array<String>) {
         val ig = Instagram.fromEnv() ?: error("Set IG_ACCESS_TOKEN first")
         val (id, username) = ig.account()
         log("Instagram token OK: @$username (account id $id)")
+        log("Instagram publishing limit: " + runCatching { ig.publishingLimit() }.getOrElse { "can't read it: ${it.message}" })
         return
     }
-    error("Unknown command '${args.first()}'. Use: list | download <n|id|link> [--force] | clip-vod <n|id|link> [--max N] [--force] | clip [--max N] <video...> | post <clips folder...> [--all] | queue [clear] | ig-check")
+    // Upload without publishing, to see what Instagram rejects: ps5-vod-fetcher ig-test <video> [--safe|--mute]
+    if (args.firstOrNull() == "ig-test") {
+        val ig = Instagram.fromEnv() ?: error("Set IG_ACCESS_TOKEN first")
+        val video = args.drop(1).firstOrNull { !it.startsWith("--") } ?: error("Usage: ig-test <video.mp4> [--safe|--mute]")
+        val variant = when {
+            "--mute" in args -> "mute"
+            "--safe" in args -> "safe"
+            else -> ""
+        }
+        try { ig.testUpload(File(video), variant) } catch (e: Exception) { log("Instagram test: FAILED: ${e.message}") }
+        return
+    }
+    error("Unknown command '${args.first()}'. Use: list | download <n|id|link> [--force] | clip-vod <n|id|link> [--max N] [--force] | clip [--max N] <video...> | post <clips folder...> [--all] | queue [clear | post [N|all]] | ig-check | ig-test <video> [--safe|--mute]")
 }
 
 // ---------- Service: fetch + clip (daily or polling), post one Reel per posting time ----------
