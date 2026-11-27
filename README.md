@@ -211,6 +211,7 @@ docker exec -it vod-fetcher /app/bin/ps5-vod-fetcher <command>
 | `clip-vod <n\|id\|link>` | Downloads the VOD if needed, then clips it. The clips go into the posting queue. |
 | `clip-vod <n\|id\|link> --max N` | Same, but makes at most N clips (default `MAX_CLIPS`, 8). |
 | `clip-vod <n\|id\|link> --force` | Downloads the VOD again first, even if it's already there. |
+| `rezoom [clips folder…]` | Renders horizontal clips again with the current `CLIP_ZOOM`: same moments, captions and file names, no Claude call. With no folder, it does every folder still in the posting queue. Vertical, already posted and deleted clips are left alone. Needs the VOD still in `/data/vods` (kept `VOD_RETENTION_DAYS`). |
 | `clip <file.mp4> [more.mp4…]` | Clips video files already on disk, e.g. `/data/vods/<name>.mp4`. `--max N` works here too. If a VOD was clipped before, the new clips go to `name_2`, `name_3` and so on, so earlier clips are kept. |
 
 **Posting queue**

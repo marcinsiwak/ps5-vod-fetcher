@@ -361,8 +361,33 @@ class Clipper(private val cfg: ClipConfig) {
     /** Width the 16:9 frame is scaled to before the middle 1080 px are kept (even, for H.264). */
     private fun zoomWidth() = (Math.round(1080 * cfg.zoom / 2) * 2).toInt()
 
-    private fun render(video: File, out: File, c: ClipIdea): Boolean {
-        val vf = when (renderStyle(c)) {
+    /**
+     * `rezoom`: renders [dir]'s horizontal clips again from [video] with the current CLIP_ZOOM, keeping the same
+     * moments, captions and file names. Vertical, already posted and deleted clips are left alone.
+     * Returns how many were re-rendered.
+     */
+    fun rerender(dir: File, video: File): Int {
+        val posted = readPosted(dir)
+        var done = 0
+        for (c in readClips(dir)) {
+            val f = File(dir, c.file)
+            if (c.framing == "vertical" || !f.exists()) continue
+            if (posted[c.file]?.mediaId != null) { log("  ${c.file}: already posted, left as is"); continue }
+            val tmp = File(dir, "${f.nameWithoutExtension}.rezoom.tmp.mp4")
+            val idea = ClipIdea(c.startSec, c.endSec, c.category, c.score, c.title, c.caption, c.hashtags, c.reason, c.game)
+            if (render(video, tmp, idea, style = "blur")) {
+                java.nio.file.Files.move(tmp.toPath(), f.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                log("  ${c.file}: re-rendered (zoom ${cfg.zoom})")
+                done++
+            } else {
+                tmp.delete()
+            }
+        }
+        return done
+    }
+
+    private fun render(video: File, out: File, c: ClipIdea, style: String = renderStyle(c)): Boolean {
+        val vf = when (style) {
             "crop" -> "scale=-2:1920,crop=1080:1920,setsar=1"
             else -> "split[a][b];" +
                 "[a]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,boxblur=8:2,scale=1080:1920[bg];" +

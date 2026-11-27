@@ -205,6 +205,13 @@ fun fetchVod(cfg: Config, which: String, force: Boolean): File {
     return file
 }
 
+/** The VOD a clips folder was made from: same name, or with a `_2`, `_3`… re-run suffix removed. */
+fun vodForClipFolder(cfg: Config, dir: File): File? {
+    val names = listOf(dir.name, dir.name.replace(Regex("_\\d+$"), "")).distinct()
+    val vods = cfg.downloadDir.listFiles { f -> f.isFile && f.extension.lowercase() in setOf("mp4", "mkv", "webm") }.orEmpty()
+    return names.firstNotNullOfOrNull { n -> vods.firstOrNull { it.nameWithoutExtension.take(100) == n } }
+}
+
 fun downloadedVod(cfg: Config, b: Broadcast): File? =
     cfg.downloadDir.listFiles { f -> f.extension == "mp4" && f.nameWithoutExtension.endsWith("_${b.id}") }?.firstOrNull()
 
@@ -215,6 +222,28 @@ fun command(args: Array<String>) {
         val clipper = Clipper(clipConfigWithMax(rest))
         if (rest.isEmpty()) error("Usage: clip [--max N] <video.mp4> [more.mp4 ...]")
         rest.forEach { clipper.process(File(it), newRun = true) }
+        return
+    }
+    // Re-render horizontal clips with the current CLIP_ZOOM: ps5-vod-fetcher rezoom [clips folder...]
+    // (no folder = every folder still in the posting queue)
+    if (args.firstOrNull() == "rezoom") {
+        val cfg = Config()
+        val clipper = Clipper(ClipConfig())
+        val dirs = args.drop(1).map { File(it) }.ifEmpty {
+            clipsDir().listFiles { f -> f.isDirectory && File(f, "clips.json").exists() && !File(f, "POSTED.txt").exists() }
+                ?.sortedBy { it.name }.orEmpty()
+        }
+        if (dirs.isEmpty()) return println("No clip folders to re-render (the posting queue is empty).")
+        var total = 0
+        for (dir in dirs) {
+            if (!File(dir, "clips.json").exists()) { log("${dir.name}: no clips.json, skipped"); continue }
+            val vod = vodForClipFolder(cfg, dir)
+                ?: run { log("${dir.name}: the VOD is no longer in ${cfg.downloadDir.path} (deleted after VOD_RETENTION_DAYS?), skipped"); null }
+                ?: continue
+            log("${dir.name}: re-rendering from ${vod.name}…")
+            total += clipper.rerender(dir, vod)
+        }
+        log("Done: $total clip(s) re-rendered with CLIP_ZOOM=${ClipConfig().zoom}")
         return
     }
     // Numbered list of your finished streams (newest first): ps5-vod-fetcher list
@@ -306,7 +335,7 @@ fun command(args: Array<String>) {
         try { ig.testUpload(File(video), variant) } catch (e: Exception) { log("Instagram test: FAILED: ${e.message}") }
         return
     }
-    error("Unknown command '${args.first()}'. Use: list | download <n|id|link> [--force] | clip-vod <n|id|link> [--max N] [--force] | clip [--max N] <video...> | post <clips folder...> [--all] | queue [clear | post [N|all]] | ig-check | ig-test <video> [--safe|--mute]")
+    error("Unknown command '${args.first()}'. Use: list | rezoom [clips folder...] | download <n|id|link> [--force] | clip-vod <n|id|link> [--max N] [--force] | clip [--max N] <video...> | post <clips folder...> [--all] | queue [clear | post [N|all]] | ig-check | ig-test <video> [--safe|--mute]")
 }
 
 // ---------- Service: fetch + clip (daily or polling), post one Reel per posting time ----------
