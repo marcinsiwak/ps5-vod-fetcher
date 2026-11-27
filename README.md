@@ -95,7 +95,7 @@ How it works (`src/main/kotlin/Clipper.kt`):
 1. **Audio scan:** ffmpeg measures loudness every second, and spikes (explosions, crashes, shouting) are passed to Claude as hints.
 2. **Contact sheets:** one keyframe every `CLIP_FRAME_INTERVAL` seconds (default 4), tiled 3×3, so each image covers 36 s of footage. Only keyframes are decoded, so this is fast on a Pi.
 3. **Claude**, run as `claude -p` (`CLIP_MODEL=haiku` by default, or `sonnet`/`opus` for sharper picks), reads about 12 minutes of sheets per run with its Read tool and returns clip candidates as structured JSON: start/end, category, score from 1 to 10, game, title, caption and hashtags. Cutscenes, cinematics, replays and photo mode are never clipped (Claude flags clips that include one and they are dropped).
-4. The best non-overlapping clips scoring 5 or more (up to `MAX_CLIPS`) are rendered with ffmpeg. With `CLIP_STYLE=auto` (default) Claude decides per clip: **vertical** (center crop to full-screen 9:16) when the action stays in the middle, or **horizontal** (the whole 16:9 frame on a blurred background) when it spreads across the screen or the HUD matters. `CLIP_STYLE=crop` or `blur` forces one style for every clip. The choice is saved as `framing` in `clips.json`.
+4. The best non-overlapping clips scoring 5 or more (up to `MAX_CLIPS`) are rendered with ffmpeg. With `CLIP_STYLE=auto` (default) Claude decides per clip: **vertical** (center crop to full-screen 9:16) when the action stays in the middle, or **horizontal** (the 16:9 frame on a blurred background, zoomed in a bit by `CLIP_ZOOM`, default 1.33 = the middle 75% of the width) when it spreads across the screen or the HUD matters. `CLIP_STYLE=crop` or `blur` forces one style for every clip. The choice is saved as `framing` in `clips.json`.
 
 Output goes to `CLIPS_DIR/<vod name>/` (on the Pi: `/mnt/ssd/clips`, which you can change with `CLIPS_DIR=` in `.env`):
 ```
@@ -247,6 +247,7 @@ docker exec vod-fetcher tail -f /data/clip.log
 | `AUTO_POST` | `true` | `false` means only folders with an `APPROVED` file join the queue. |
 | `MAX_CLIPS` | `8` | Number of clips per VOD. |
 | `CLIP_STYLE` | `auto` | `auto` lets Claude pick vertical or horizontal per clip; `crop` or `blur` forces one style. |
+| `CLIP_ZOOM` | `1.33` | Zoom for horizontal clips: `1.0` shows the whole frame, `1.33` the middle 75% of the width (bigger picture, sides cut), up to `3.0`. Only affects newly rendered clips. |
 | `CLIP_MODEL` | `haiku` | Claude model for clipping: `haiku`, `sonnet` or `opus`. |
 | `CLIP_FRAME_INTERVAL` | `4` | Seconds between sampled frames; lower catches more (e.g. short cutscenes) but uses more of your Claude plan. |
 | `CLIP_ENABLED` | `true` | `false` turns AI clipping off. |

@@ -50,6 +50,9 @@ data class ClipConfig(
     // "blur" = whole 16:9 frame centred on a blurred fill (keeps HUD/context), "crop" = centre crop to 9:16
     // "auto" (default) = Claude picks per clip: "crop" for vertical, "blur" for keeping the horizontal frame
     val style: String = System.getenv("CLIP_STYLE")?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: "auto",
+    // Horizontal ("blur") clips: zoom into the 16:9 frame, cutting its sides. 1.0 = whole frame,
+    // 1.33 (default) = middle 75% of the width, ~3.16 = as tight as the vertical crop.
+    val zoom: Double = (System.getenv("CLIP_ZOOM")?.trim()?.toDoubleOrNull() ?: 1.33).coerceIn(1.0, 3.0),
     // seconds between sampled frames; lower = finer detection, more usage
     val frameInterval: Int = System.getenv("CLIP_FRAME_INTERVAL")?.toInt() ?: 4,
     // the Claude Code CLI binary
@@ -355,12 +358,15 @@ class Clipper(private val cfg: ClipConfig) {
         else -> if (c.framing == "vertical") "crop" else "blur"
     }
 
+    /** Width the 16:9 frame is scaled to before the middle 1080 px are kept (even, for H.264). */
+    private fun zoomWidth() = (Math.round(1080 * cfg.zoom / 2) * 2).toInt()
+
     private fun render(video: File, out: File, c: ClipIdea): Boolean {
         val vf = when (renderStyle(c)) {
             "crop" -> "scale=-2:1920,crop=1080:1920,setsar=1"
             else -> "split[a][b];" +
                 "[a]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,boxblur=8:2,scale=1080:1920[bg];" +
-                "[b]scale=1080:-2[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1"
+                "[b]scale=${zoomWidth()}:-2,crop=1080:ih[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1"
         }
         val ok = run(
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
