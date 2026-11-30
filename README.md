@@ -190,6 +190,30 @@ While the app is in development mode, it can only post to accounts added to the 
 2. Generate the token for that configuration and paste it into `IG_ACCESS_TOKEN=`.
 3. Run `./post.ps1 -Check`. The app finds the account through `me/assigned_instagram_accounts`; a user token whose Instagram is linked to a Page also works. System-user tokens don't expire, so `FB_APP_ID` and `FB_APP_SECRET` aren't needed.
 
+## 8b. TikTok drafts (semi-automatic)
+TikTok has its **own queue**, with the same rules as Instagram: oldest VOD first, best clip first, expiry for clips under 7/10. At each time in `TIKTOK_TIMES` (default `12:00,17:00,21:00`) the next clip is sent **to your TikTok inbox as a draft**. You get a Telegram message with its caption. Open TikTok → Inbox, paste the caption, pick a sound and publish.
+
+Why drafts and not automatic posting: TikTok's API only publishes *public* posts for apps that passed TikTok's audit, and it doesn't approve personal tools. Draft (inbox) upload works without the audit. In this mode TikTok's API takes no caption, so the caption is sent to Telegram for you to copy.
+
+- **State:** each folder has `tiktok.json` (what went to TikTok) and `TIKTOK_DONE.txt` when it's finished. These are separate from Instagram's `posted.json` / `POSTED.txt`, so a clip can be on one platform and still waiting for the other.
+- **Clips from before TikTok was set up are never sent.** On first start, every existing clips folder is listed in `state/tiktok_skip.txt`. Remove a line to put that folder back, or send single clips with `tiktok post <folder>`.
+- **Too many drafts waiting:** TikTok allows at most 5 unpublished drafts per 24 h. When it says no, TikTok **pauses**: no clip loses an attempt, and you get one Telegram message, plus one more when it goes through again. A token problem or a rate limit pauses it the same way. While paused, clips under 7/10 can still expire.
+- **TikTok refuses the file** (format, frame rate, size): it tries a re-encoded copy right away. Other failures count as attempts, 3 per clip, as on Instagram.
+
+**One-time setup:**
+1. At developers.tiktok.com, create an app with platform **Desktop**, then add the **Login Kit** and **Content Posting API** products. Under Login Kit, add the redirect URI `http://127.0.0.1:*/callback/`. Scopes: `user.info.basic`, `video.upload`. If the form insists on Terms of Service / Privacy Policy URLs, any URL works for a sandbox app.
+2. Switch the app to **Sandbox** and add your TikTok account as a **target user**. Nothing has to be reviewed.
+3. Copy the **Client key** and **Client secret** into `TIKTOK_CLIENT_KEY=` / `TIKTOK_CLIENT_SECRET=` in `vod.env` and restart the container.
+4. Log in: `docker exec -it vod-fetcher /app/bin/ps5-vod-fetcher tiktok-login`. Open the printed link and allow access. The browser then lands on a `127.0.0.1` page that **can't load, which is expected**. Copy the whole address from the address bar and paste it into the command. Without `-it`, finish with `tiktok-login '<pasted address>'`.
+5. Check: `tiktok-check` prints your TikTok name and how many days the login is good for (about 180). Telegram reminds you 30 days before it ends; then run `tiktok-login` again.
+
+## 8c. Telegram notifications
+A Telegram bot messages you when there's something to do: a TikTok draft with its caption (tap to copy), TikTok paused or resumed, the TikTok login expiring soon, a token problem on either platform, a clip that gave up after 3 attempts, `⚠ NO SHORTS`, and an Instagram Reel that only went up muted or re-encoded. Routine successes are not sent. If Telegram can't be reached, it only logs a line.
+
+1. In Telegram, message **@BotFather** → `/newbot` and copy the token into `TELEGRAM_BOT_TOKEN=`.
+2. Open your new bot and press **Start**.
+3. Run `docker exec vod-fetcher /app/bin/ps5-vod-fetcher telegram-setup`. It prints your chat id: put it in `TELEGRAM_CHAT_ID=`, restart, and run `telegram-setup` again to get a test message.
+
 ## 9. Commands & settings
 Run a command inside the running container (`vod-fetcher` with `deploy/docker-compose.yml`; use your own container name otherwise):
 ```bash
@@ -218,9 +242,9 @@ docker exec -it vod-fetcher /app/bin/ps5-vod-fetcher <command>
 
 | Command | What it does |
 |---|---|
-| `queue` | Shows what will be posted when: posting time, score, clip, the caption line, and when each clip under 7/10 expires. |
-| `queue clear` | Drops everything waiting, so only VODs clipped from now on get posted. Each cleared folder gets `POSTED.txt`; delete that file to put the folder back. |
-| `queue post [N\|all]` | Posts the next clip in the queue right now (or the next N, or all of them), in queue order and 5 minutes apart. The schedule then continues with what's left. |
+| `queue` | Shows what will be posted when, for Instagram and (if set up) TikTok: posting time, score, clip, the caption line, and when each clip under 7/10 expires. |
+| `queue clear` | Drops everything waiting for Instagram, so only VODs clipped from now on get posted. Each cleared folder gets `POSTED.txt`; delete that file to put the folder back. Add `--tiktok` to clear the TikTok queue instead (`TIKTOK_DONE.txt`). |
+| `queue post [N\|all]` | Posts the next clip in the Instagram queue right now (or the next N, or all of them), in queue order and 5 minutes apart. The schedule then continues with what's left. Add `--tiktok` to send TikTok drafts instead. |
 
 **Instagram**
 
@@ -230,6 +254,16 @@ docker exec -it vod-fetcher /app/bin/ps5-vod-fetcher <command>
 | `ig-test <file.mp4>` | Uploads a clip to Instagram **without publishing** to see if it's accepted. `--safe` tries a re-encoded copy, `--mute` without sound. |
 | `post <clips folder>` | Posts that folder's next clip right away, best score first. It doesn't use up a scheduled slot. |
 | `post <clips folder> --all` | Posts all remaining clips in the folder, 5 minutes apart. |
+
+**TikTok & Telegram**
+
+| Command | What it does |
+|---|---|
+| `tiktok-login` | Logs in to TikTok (run with `docker exec -it`). Needed once, then about every 180 days. |
+| `tiktok-check` | Checks the TikTok login, prints your name, the days left, and whether TikTok is paused. |
+| `tiktok-test <file.mp4>` | Sends a file to your TikTok inbox as a **real draft** (delete it there), without recording it or messaging Telegram. `--safe` tries the re-encoded copy. |
+| `tiktok post <clips folder> [--all]` | Sends that folder's next clip (or all of them) to your TikTok inbox right away. It also works for folders in `tiktok_skip.txt`. |
+| `telegram-setup` | Shows your Telegram chat id and sends a test message. |
 
 **Without a command**, the app runs as the service, which is what the container does on its own. It checks YouTube daily at `RUN_AT` (or every `POLL_SECONDS` if `RUN_AT=off`), then downloads, clips and deletes old VODs. It also posts one Reel at each time in `POST_TIMES`.
 
@@ -244,6 +278,9 @@ docker exec vod-fetcher tail -f /data/clip.log
 | Setting | Default | Meaning |
 |---|---|---|
 | `POST_TIMES` | `12:00,17:00,21:00` | One Reel at each time; `off` means you post by hand only. |
+| `TIKTOK_TIMES` | `12:00,17:00,21:00` | One TikTok draft at each time; `off` means you send by hand only. Keep it at 5 or fewer a day (TikTok's limit on drafts waiting). |
+| `TIKTOK_CLIENT_KEY` / `TIKTOK_CLIENT_SECRET` | – | Your TikTok app; set both to turn TikTok on (then run `tiktok-login`). |
+| `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | – | Telegram notifications; see `telegram-setup`. |
 | `POST_MAX_AGE_DAYS` | `7` | Clips under 7/10 expire this many days after the stream; `0` means never. |
 | `AUTO_POST` | `true` | `false` means only folders with an `APPROVED` file join the queue. |
 | `MAX_CLIPS` | `8` | Number of clips per VOD. |

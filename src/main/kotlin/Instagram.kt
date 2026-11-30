@@ -41,7 +41,12 @@ private val igJson = Json { ignoreUnknownKeys = true; prettyPrint = true }
     val audio: String? = null,
 )
 
-class Instagram(private val envToken: String, private val tokenFile: File) {
+class Instagram(private val envToken: String, private val tokenFile: File) : Poster {
+    override val platform = Platform.INSTAGRAM
+    private val gap = PostGap(Platform.INSTAGRAM)
+
+    override fun ready() { account() }
+
     companion object {
         fun fromEnv(): Instagram? = System.getenv("IG_ACCESS_TOKEN")?.trim()?.takeIf { it.isNotEmpty() }?.let {
             Instagram(it, File(System.getenv("IG_TOKEN_FILE") ?: "./ig_token.json"))
@@ -208,28 +213,6 @@ class Instagram(private val envToken: String, private val tokenFile: File) {
         }
     }
 
-    // ---------- fallback versions (temp files, the caller deletes them) ----------
-    /** Instagram's safest Reel settings: 30 fps, lower bitrate, H.264 level 4.1, stereo AAC. */
-    private fun reencode(video: File) = ffmpegTo("ig-safe-", "re-encoding", "-i", video.path,
-        "-vf", "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2,fps=30,format=yuv420p",
-        "-c:v", "libx264", "-profile:v", "high", "-level", "4.1", "-preset", "veryfast", "-crf", "23",
-        "-maxrate", "6M", "-bufsize", "12M", "-g", "60",
-        "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2")
-
-    private fun muted(video: File) = ffmpegTo("ig-mute-", "removing the sound", "-i", video.path, "-c:v", "copy", "-an")
-
-    private fun ffmpegTo(prefix: String, what: String, vararg args: String): File {
-        val out = File.createTempFile(prefix, ".mp4")
-        val p = ProcessBuilder(listOf("ffmpeg", "-hide_banner", "-loglevel", "error", "-y") + args +
-            listOf("-movflags", "+faststart", out.path)).redirectErrorStream(true).start()
-        val output = p.inputStream.bufferedReader().readText()
-        if (p.waitFor() != 0 || out.length() == 0L) {
-            out.delete()
-            error("$what failed: ${output.take(300)}")
-        }
-        return out
-    }
-
     /** Creates a Reel container and uploads [video] into it, up to [tries] times. Returns the container id. */
     private fun upload(video: File, caption: String, tok: String, igId: String, tries: Int): String {
         var containerId = ""
@@ -279,40 +262,23 @@ class Instagram(private val envToken: String, private val tokenFile: File) {
      * Posts one clip and records the result in posted.json (a failure counts as an attempt).
      * Waits until [POST_GAP] has passed since the previous Reel, also across processes (see [PostGap]).
      */
-    fun postClip(dir: File, c: ClipOut): Boolean {
-        PostGap.waitTurn()
-        val posted = readPosted(dir).toMutableMap()
-        val rec = posted[c.file] ?: PostRecord()
+    override fun postClip(dir: File, c: ClipOut): PostResult {
+        gap.waitTurn()
         log("Instagram: posting ${dir.name}/${c.file} (score ${c.score}/10)…")
         try {
             val (mediaId, link, audio) = postReel(File(dir, c.file), caption(c))
-            posted[c.file] = rec.copy(mediaId = mediaId, permalink = link, postedAt = Instant.now().toString(),
-                attempts = rec.attempts + 1, lastError = null, audio = audio)
+            recordAttempt(dir, c, platform, mediaId = mediaId, permalink = link, audio = audio)
             log("Instagram: posted ${c.file}${audio?.let { " ($it)" } ?: ""} → ${link ?: mediaId}")
-            return true
+            if (audio != null) Telegram.notify("🔇 <b>Instagram</b> took <code>${Telegram.esc("${dir.name}/${c.file}")}</code> " +
+                "only <b>$audio</b>.\n${Telegram.esc(link ?: mediaId)}\n" +
+                "To post it with music, delete that Reel and post the clip by hand from the app.")
+            return PostResult.POSTED
         } catch (e: Exception) {
-            val r = rec.copy(attempts = rec.attempts + 1, lastError = e.message)
-            posted[c.file] = r
-            log("Instagram: failed ${c.file} (attempt ${r.attempts}/$MAX_ATTEMPTS): ${e.message}" +
-                if (r.attempts >= MAX_ATTEMPTS) " — giving up on this clip" else " — retrying at the next posting time")
-            return false
+            recordAttempt(dir, c, platform, error = e.message)
+            return PostResult.FAILED
         } finally {
-            PostGap.markPosted()
-            writePosted(dir, posted)
+            gap.markPosted()
         }
-    }
-
-    /**
-     * Manual posting: the folder's next unposted clip (best score first), or all of them with [all]
-     * (5 minutes apart). Ignores expiry and the attempt limit, since you asked for it explicitly.
-     */
-    fun postFolder(dir: File, all: Boolean) {
-        account() // token problems throw here, before any clip burns an attempt
-        val todo = unposted(dir)
-        if (todo.isEmpty()) return log("Instagram: nothing left to post in ${dir.name}")
-        (if (all) todo else todo.take(1)).forEach { postClip(dir, it) }
-        val left = unposted(dir).size
-        log("Instagram: ${dir.name}: $left clip(s) left" + if (left > 0 && !all) " (run again for the next one, or add --all)" else "")
     }
 
     // ---------- http helpers ----------
@@ -344,21 +310,24 @@ class Instagram(private val envToken: String, private val tokenFile: File) {
 fun caption(c: ClipOut) = listOf(c.caption, cleanHashtags(c.hashtags).joinToString(" ") { "#$it" })
     .map { it.trim() }.filter { it.isNotEmpty() }.joinToString("\n\n").take(2200)
 
-// ---------- clips folder state ----------
-fun readClips(dir: File): List<ClipOut> = igJson.decodeFromString(File(dir, "clips.json").readText())
+// ---------- fallback versions (temp files, the caller deletes them); shared with TikTok ----------
+/** Safest upload settings for both platforms: 30 fps, lower bitrate, H.264 level 4.1, stereo AAC. */
+fun reencode(video: File) = ffmpegTo("safe-", "re-encoding", "-i", video.path,
+    "-vf", "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2,fps=30,format=yuv420p",
+    "-c:v", "libx264", "-profile:v", "high", "-level", "4.1", "-preset", "veryfast", "-crf", "23",
+    "-maxrate", "6M", "-bufsize", "12M", "-g", "60",
+    "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2")
 
-fun readPosted(dir: File): Map<String, PostRecord> = File(dir, "posted.json").takeIf { it.exists() }
-    ?.let { igJson.decodeFromString<Map<String, PostRecord>>(it.readText()) } ?: emptyMap()
+fun muted(video: File) = ffmpegTo("mute-", "removing the sound", "-i", video.path, "-c:v", "copy", "-an")
 
-fun writePosted(dir: File, posted: Map<String, PostRecord>) =
-    File(dir, "posted.json").writeText(igJson.encodeToString(posted))
-
-/** Clips not posted yet whose .mp4 still exists (deleted = rejected), best score first. */
-fun unposted(dir: File): List<ClipOut> {
-    val posted = readPosted(dir)
-    return readClips(dir).filter { File(dir, it.file).exists() && posted[it.file]?.mediaId == null }
-        .sortedWith(compareByDescending<ClipOut> { it.score }.thenBy { it.startSec })
+private fun ffmpegTo(prefix: String, what: String, vararg args: String): File {
+    val out = File.createTempFile(prefix, ".mp4")
+    val p = ProcessBuilder(listOf("ffmpeg", "-hide_banner", "-loglevel", "error", "-y") + args +
+        listOf("-movflags", "+faststart", out.path)).redirectErrorStream(true).start()
+    val output = p.inputStream.bufferedReader().readText()
+    if (p.waitFor() != 0 || out.length() == 0L) {
+        out.delete()
+        error("$what failed: ${output.take(300)}")
+    }
+    return out
 }
-
-fun attempts(dir: File, c: ClipOut) = readPosted(dir)[c.file]?.attempts ?: 0
-fun gaveUp(dir: File, c: ClipOut) = attempts(dir, c) >= MAX_ATTEMPTS

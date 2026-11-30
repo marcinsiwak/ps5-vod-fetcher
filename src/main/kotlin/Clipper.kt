@@ -500,6 +500,7 @@ fun writeManualNote(video: File, reason: String, fix: String, folder: File = cli
         |""".trimMargin(),
     )
     log("⚠ NO SHORTS for ${video.name}: $reason Cut it manually — details in ${File(dir, MANUAL_NOTE).path}")
+    Telegram.notify("⚠ <b>No shorts</b> for <code>${Telegram.esc(video.name)}</code>\n${Telegram.esc(reason)}\nFix: ${Telegram.esc(fix)}")
 }
 
 private fun fmt(sec: Long) = if (sec >= 3600) "%d:%02d:%02d".format(sec / 3600, sec % 3600 / 60, sec % 60)
