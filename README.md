@@ -95,7 +95,7 @@ How it works (`src/main/kotlin/Clipper.kt`):
 1. **Audio scan:** ffmpeg measures loudness every second, and spikes (explosions, crashes, shouting) are passed to Claude as hints.
 2. **Contact sheets:** one keyframe every `CLIP_FRAME_INTERVAL` seconds (default 4), tiled 3×3, so each image covers 36 s of footage. Only keyframes are decoded, so this is fast on a Pi.
 3. **Claude**, run as `claude -p` (`CLIP_MODEL=haiku` by default, or `sonnet`/`opus` for sharper picks), reads about 12 minutes of sheets per run with its Read tool and returns clip candidates as structured JSON: start/end, category, score from 1 to 10, game, title, caption and hashtags. Cutscenes, cinematics, replays and photo mode are never clipped (Claude flags clips that include one and they are dropped).
-4. The best non-overlapping clips scoring 5 or more (up to `MAX_CLIPS`) are rendered with ffmpeg. With `CLIP_STYLE=auto` (default) Claude decides per clip: **vertical** (center crop to full-screen 9:16) when the action stays in the middle, or **horizontal** (the whole 16:9 frame on a blurred background) when it spreads across the screen or the HUD matters. `CLIP_STYLE=crop` or `blur` forces one style for every clip. The choice is saved as `framing` in `clips.json`.
+4. The best non-overlapping clips scoring 5 or more (up to `MAX_CLIPS`) are rendered with ffmpeg. With `CLIP_STYLE=auto` (default) Claude decides per clip: **vertical** (center crop to full-screen 9:16) when the action stays in the middle, or **horizontal** (the 16:9 frame on a blurred background, zoomed in a bit by `CLIP_ZOOM`, default 1.33 = the middle 75% of the width) when it spreads across the screen or the HUD matters. `CLIP_STYLE=crop` or `blur` forces one style for every clip. The choice is saved as `framing` in `clips.json`.
 
 Output goes to `CLIPS_DIR/<vod name>/` (on the Pi: `/mnt/ssd/clips`, which you can change with `CLIPS_DIR=` in `.env`):
 ```
@@ -162,12 +162,14 @@ New clips go into a **posting queue**, and **one Reel is published at each posti
 - **Order:** oldest VOD first; within a VOD, the highest-scoring clip first. A newer VOD's clips wait until the previous VOD is done.
 - **Expiry:** clips scoring under 7/10 that weren't posted within `POST_MAX_AGE_DAYS` (default 7) of the stream are skipped. Clips scoring 7+ never expire. `POST_MAX_AGE_DAYS=0` turns expiry off.
 - **Failures:** a failed upload uses up that posting time; the clip is retried at the next one, up to 3 times, then skipped.
+- **Instagram refuses the clip** (`ProcessingFailedError`, usually game music it won't take): the same posting time tries a re-encoded copy, then posts it **muted**. The log and `POSTED.txt` say which version went up. The API can't add music from Instagram's library; for that, post the clip by hand from the app.
 - **Spacing:** there are always at least 5 minutes between two Reels, including manual posts.
 - **See the plan:** `docker exec vod-fetcher /app/bin/ps5-vod-fetcher queue` lists every queued clip with its posting time and expiry.
 - **Skipping a clip:** delete its `.mp4`. To change the text, edit `caption` / `hashtags` in `clips.json` before its turn.
 - **Caption:** one short English reaction line that relates to the clip without describing it, then 3-5 hashtags (Instagram allows at most 5) with the game's name. `title` is only used for file names and `captions.md`.
 - **Post right away:** `docker exec vod-fetcher /app/bin/ps5-vod-fetcher post /data/clips/<vod>` posts that folder's next clip (best first); add `--all` for all of them, 5 minutes apart. Manual posts don't use up a scheduled posting time. On the PC, `./post.ps1 "clips\<vod>"` posts all (asks first; `-Yes` skips the question).
 - **Review first instead:** set `AUTO_POST=false` in `vod.env`. Then a folder joins the queue only once it has an `APPROVED` file (`touch /mnt/ssd/clips/<vod>/APPROVED`). Its place is still by stream date, and expiry still counts from the stream date.
+- **Post from the queue now:** `docker exec vod-fetcher /app/bin/ps5-vod-fetcher queue post` posts the next queued clip right away; `queue post 3` the next three, `queue post all` everything (5 minutes apart).
 - **Clear the queue:** `docker exec vod-fetcher /app/bin/ps5-vod-fetcher queue clear` drops every clip waiting now, so only VODs clipped from now on get posted. Cleared folders get `POSTED.txt`; delete it to put a folder back, or post single clips with `post <folder>`.
 - **Turn scheduled posting off:** `POST_TIMES=off` (post by hand only).
 
@@ -187,6 +189,30 @@ While the app is in development mode, it can only post to accounts added to the 
 1. In your app, open **Facebook Login for Business → Configurations** and create one with the variation **"Instagram API (Unified Login)"**. Set the access token to **System-user access token**, add your **Instagram account** as a business asset, and include the permissions `instagram_basic` and `instagram_content_publish`.
 2. Generate the token for that configuration and paste it into `IG_ACCESS_TOKEN=`.
 3. Run `./post.ps1 -Check`. The app finds the account through `me/assigned_instagram_accounts`; a user token whose Instagram is linked to a Page also works. System-user tokens don't expire, so `FB_APP_ID` and `FB_APP_SECRET` aren't needed.
+
+## 8b. TikTok drafts (semi-automatic)
+TikTok has its **own queue**, with the same rules as Instagram: oldest VOD first, best clip first, expiry for clips under 7/10. At each time in `TIKTOK_TIMES` (default `12:00,17:00,21:00`) the next clip is sent **to your TikTok inbox as a draft**. You get a Telegram message with its caption. Open TikTok → Inbox, paste the caption, pick a sound and publish.
+
+Why drafts and not automatic posting: TikTok's API only publishes *public* posts for apps that passed TikTok's audit, and it doesn't approve personal tools. Draft (inbox) upload works without the audit. In this mode TikTok's API takes no caption, so the caption is sent to Telegram for you to copy.
+
+- **State:** each folder has `tiktok.json` (what went to TikTok) and `TIKTOK_DONE.txt` when it's finished. These are separate from Instagram's `posted.json` / `POSTED.txt`, so a clip can be on one platform and still waiting for the other.
+- **Clips from before TikTok was set up are never sent.** On first start, every existing clips folder is listed in `state/tiktok_skip.txt`. Remove a line to put that folder back, or send single clips with `tiktok post <folder>`.
+- **Too many drafts waiting:** TikTok allows at most 5 unpublished drafts per 24 h. When it says no, TikTok **pauses**: no clip loses an attempt, and you get one Telegram message, plus one more when it goes through again. A token problem or a rate limit pauses it the same way. While paused, clips under 7/10 can still expire.
+- **TikTok refuses the file** (format, frame rate, size): it tries a re-encoded copy right away. Other failures count as attempts, 3 per clip, as on Instagram.
+
+**One-time setup:**
+1. At developers.tiktok.com, create an app with platform **Desktop**, then add the **Login Kit** and **Content Posting API** products. Under Login Kit, add the redirect URI `http://127.0.0.1:*/callback/`. Scopes: `user.info.basic`, `video.upload`. If the form insists on Terms of Service / Privacy Policy URLs, any URL works for a sandbox app.
+2. Switch the app to **Sandbox** and add your TikTok account as a **target user**. Nothing has to be reviewed.
+3. Copy the **Client key** and **Client secret** into `TIKTOK_CLIENT_KEY=` / `TIKTOK_CLIENT_SECRET=` in `vod.env` and restart the container.
+4. Log in: `docker exec -it vod-fetcher /app/bin/ps5-vod-fetcher tiktok-login`. Open the printed link and allow access. The browser then lands on a `127.0.0.1` page that **can't load, which is expected**. Copy the whole address from the address bar and paste it into the command. Without `-it`, finish with `tiktok-login '<pasted address>'`.
+5. Check: `tiktok-check` prints your TikTok name and how many days the login is good for (about 180). Telegram reminds you 30 days before it ends; then run `tiktok-login` again.
+
+## 8c. Telegram notifications
+A Telegram bot messages you when there's something to do: a TikTok draft with its caption (tap to copy), TikTok paused or resumed, the TikTok login expiring soon, a token problem on either platform, a clip that gave up after 3 attempts, `⚠ NO SHORTS`, and an Instagram Reel that only went up muted or re-encoded. Routine successes are not sent. If Telegram can't be reached, it only logs a line.
+
+1. In Telegram, message **@BotFather** → `/newbot` and copy the token into `TELEGRAM_BOT_TOKEN=`.
+2. Open your new bot and press **Start**.
+3. Run `docker exec vod-fetcher /app/bin/ps5-vod-fetcher telegram-setup`. It prints your chat id: put it in `TELEGRAM_CHAT_ID=`, restart, and run `telegram-setup` again to get a test message.
 
 ## 9. Commands & settings
 Run a command inside the running container (`vod-fetcher` with `deploy/docker-compose.yml`; use your own container name otherwise):
@@ -209,22 +235,35 @@ docker exec -it vod-fetcher /app/bin/ps5-vod-fetcher <command>
 | `clip-vod <n\|id\|link>` | Downloads the VOD if needed, then clips it. The clips go into the posting queue. |
 | `clip-vod <n\|id\|link> --max N` | Same, but makes at most N clips (default `MAX_CLIPS`, 8). |
 | `clip-vod <n\|id\|link> --force` | Downloads the VOD again first, even if it's already there. |
+| `rezoom [clips folder…]` | Renders horizontal clips again with the current `CLIP_ZOOM`: same moments, captions and file names, no Claude call. With no folder, it does every folder still in the posting queue. Vertical, already posted and deleted clips are left alone. Needs the VOD still in `/data/vods` (kept `VOD_RETENTION_DAYS`). |
 | `clip <file.mp4> [more.mp4…]` | Clips video files already on disk, e.g. `/data/vods/<name>.mp4`. `--max N` works here too. If a VOD was clipped before, the new clips go to `name_2`, `name_3` and so on, so earlier clips are kept. |
 
 **Posting queue**
 
 | Command | What it does |
 |---|---|
-| `queue` | Shows what will be posted when: posting time, score, clip, the caption line, and when each clip under 7/10 expires. |
-| `queue clear` | Drops everything waiting, so only VODs clipped from now on get posted. Each cleared folder gets `POSTED.txt`; delete that file to put the folder back. |
+| `queue` | Shows what will be posted when, for Instagram and (if set up) TikTok: posting time, score, clip, the caption line, and when each clip under 7/10 expires. |
+| `queue clear` | Drops everything waiting for Instagram, so only VODs clipped from now on get posted. Each cleared folder gets `POSTED.txt`; delete that file to put the folder back. Add `--tiktok` to clear the TikTok queue instead (`TIKTOK_DONE.txt`). |
+| `queue post [N\|all]` | Posts the next clip in the Instagram queue right now (or the next N, or all of them), in queue order and 5 minutes apart. The schedule then continues with what's left. Add `--tiktok` to send TikTok drafts instead. |
 
 **Instagram**
 
 | Command | What it does |
 |---|---|
-| `ig-check` | Checks the Instagram token and prints the account (`@name`). |
+| `ig-check` | Checks the Instagram token, prints the account (`@name`) and how many of the 24-hour API posts are used. |
+| `ig-test <file.mp4>` | Uploads a clip to Instagram **without publishing** to see if it's accepted. `--safe` tries a re-encoded copy, `--mute` without sound. |
 | `post <clips folder>` | Posts that folder's next clip right away, best score first. It doesn't use up a scheduled slot. |
 | `post <clips folder> --all` | Posts all remaining clips in the folder, 5 minutes apart. |
+
+**TikTok & Telegram**
+
+| Command | What it does |
+|---|---|
+| `tiktok-login` | Logs in to TikTok (run with `docker exec -it`). Needed once, then about every 180 days. |
+| `tiktok-check` | Checks the TikTok login, prints your name, the days left, and whether TikTok is paused. |
+| `tiktok-test <file.mp4>` | Sends a file to your TikTok inbox as a **real draft** (delete it there), without recording it or messaging Telegram. `--safe` tries the re-encoded copy. |
+| `tiktok post <clips folder> [--all]` | Sends that folder's next clip (or all of them) to your TikTok inbox right away. It also works for folders in `tiktok_skip.txt`. |
+| `telegram-setup` | Shows your Telegram chat id and sends a test message. |
 
 **Without a command**, the app runs as the service, which is what the container does on its own. It checks YouTube daily at `RUN_AT` (or every `POLL_SECONDS` if `RUN_AT=off`), then downloads, clips and deletes old VODs. It also posts one Reel at each time in `POST_TIMES`.
 
@@ -239,10 +278,14 @@ docker exec vod-fetcher tail -f /data/clip.log
 | Setting | Default | Meaning |
 |---|---|---|
 | `POST_TIMES` | `12:00,17:00,21:00` | One Reel at each time; `off` means you post by hand only. |
+| `TIKTOK_TIMES` | `12:00,17:00,21:00` | One TikTok draft at each time; `off` means you send by hand only. Keep it at 5 or fewer a day (TikTok's limit on drafts waiting). |
+| `TIKTOK_CLIENT_KEY` / `TIKTOK_CLIENT_SECRET` | – | Your TikTok app; set both to turn TikTok on (then run `tiktok-login`). |
+| `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | – | Telegram notifications; see `telegram-setup`. |
 | `POST_MAX_AGE_DAYS` | `7` | Clips under 7/10 expire this many days after the stream; `0` means never. |
 | `AUTO_POST` | `true` | `false` means only folders with an `APPROVED` file join the queue. |
 | `MAX_CLIPS` | `8` | Number of clips per VOD. |
 | `CLIP_STYLE` | `auto` | `auto` lets Claude pick vertical or horizontal per clip; `crop` or `blur` forces one style. |
+| `CLIP_ZOOM` | `1.33` | Zoom for horizontal clips: `1.0` shows the whole frame, `1.33` the middle 75% of the width (bigger picture, sides cut), up to `3.0`. Only affects newly rendered clips. |
 | `CLIP_MODEL` | `haiku` | Claude model for clipping: `haiku`, `sonnet` or `opus`. |
 | `CLIP_FRAME_INTERVAL` | `4` | Seconds between sampled frames; lower catches more (e.g. short cutscenes) but uses more of your Claude plan. |
 | `CLIP_ENABLED` | `true` | `false` turns AI clipping off. |

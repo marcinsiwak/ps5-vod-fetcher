@@ -1,3 +1,5 @@
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import java.io.File
 import java.time.Duration
 import java.time.Instant
@@ -7,13 +9,42 @@ import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 
-// ---------- Posting queue ----------
-// One Reel per posting time (POST_TIMES, default 12:00, 17:00 and 21:00). VODs are posted oldest first, and a VOD's
-// clips best score first; a newer VOD waits until the older one is done. Clips scoring below
-// NEVER_EXPIRE_SCORE that weren't posted within POST_MAX_AGE_DAYS of the stream are skipped.
+// ---------- Posting queues ----------
+// Each platform has its own queue, schedule and per-folder state, with the same rules: one post per posting time,
+// VODs oldest first, a VOD's clips best score first; a newer VOD waits until the older one is done. Clips scoring
+// below NEVER_EXPIRE_SCORE that weren't posted within POST_MAX_AGE_DAYS of the stream are skipped.
 
 const val NEVER_EXPIRE_SCORE = 7
 val POST_GAP: Duration = Duration.ofMinutes(5)
+
+/** Where clips go. Each one keeps its own state file and done-marker in every clips folder. */
+enum class Platform(
+    val label: String,
+    /** per clip: posted / attempts (see [PostRecord]) */
+    val stateFile: String,
+    /** written when the folder has nothing left for this platform; the folder then leaves its queue */
+    val doneFile: String,
+    /** what one post is called in messages */
+    val noun: String,
+    val timesVar: String,
+    /** CLI flag for `queue post` / `queue clear` */
+    val flag: String,
+) {
+    INSTAGRAM("Instagram", "posted.json", "POSTED.txt", "Reel", "POST_TIMES", "--ig"),
+    TIKTOK("TikTok", "tiktok.json", "TIKTOK_DONE.txt", "draft", "TIKTOK_TIMES", "--tiktok"),
+}
+
+/** What happened to one post attempt. PAUSED = an account-side problem: not the clip's fault, stop for now. */
+enum class PostResult { POSTED, FAILED, PAUSED }
+
+/** Something that can post clips to a [Platform]. */
+interface Poster {
+    val platform: Platform
+    /** Throws if the token / account can't post right now (checked before a clip uses up an attempt). */
+    fun ready()
+    /** Posts one clip and records it in the folder's state file. */
+    fun postClip(dir: File, c: ClipOut): PostResult
+}
 
 data class PostConfig(
     val times: List<LocalTime>,
@@ -22,7 +53,7 @@ data class PostConfig(
     /** false = only folders with an APPROVED file join the queue */
     val autoPost: Boolean,
 ) {
-    /** The first posting time strictly after [t], or null when POST_TIMES=off. */
+    /** The first posting time strictly after [t], or null when the platform's times are off. */
     fun nextSlotAfter(t: ZonedDateTime): ZonedDateTime? {
         val local = t.withZoneSameInstant(zone)
         return (0L..1L).flatMap { d -> times.map { ZonedDateTime.of(local.toLocalDate().plusDays(d), it, zone) } }
@@ -30,22 +61,66 @@ data class PostConfig(
     }
 
     companion object {
-        fun fromEnv() = PostConfig(
-            times = parseTimes(System.getenv("POST_TIMES")?.takeIf { it.isNotBlank() } ?: "12:00,17:00,21:00"),
+        fun fromEnv(p: Platform = Platform.INSTAGRAM) = PostConfig(
+            times = parseTimes(p.timesVar, System.getenv(p.timesVar)?.takeIf { it.isNotBlank() } ?: "12:00,17:00,21:00"),
             zone = ZoneId.of(System.getenv("RUN_TZ")?.takeIf { it.isNotBlank() } ?: "Europe/Warsaw"),
             maxAgeDays = System.getenv("POST_MAX_AGE_DAYS")?.takeIf { it.isNotBlank() }?.toLong() ?: 7,
             autoPost = System.getenv("AUTO_POST")?.lowercase() != "false",
         )
 
         /** "12:00,17:00,21:00" (also "9:30") → sorted times; "off" → none. */
-        private fun parseTimes(s: String): List<LocalTime> {
+        private fun parseTimes(name: String, s: String): List<LocalTime> {
             if (s.trim().equals("off", ignoreCase = true)) return emptyList()
             return s.split(",").map { it.trim() }.filter { it.isNotEmpty() }.map {
-                val (h, m) = (it.split(":") + "0").map { p -> p.trim().toIntOrNull() ?: error("POST_TIMES: bad time '$it'") }
+                val (h, m) = (it.split(":") + "0").map { p -> p.trim().toIntOrNull() ?: error("$name: bad time '$it'") }
                 LocalTime.of(h, m)
             }.distinct().sorted()
         }
     }
+}
+
+// ---------- clips folder state ----------
+private val stateJson = Json { ignoreUnknownKeys = true; prettyPrint = true }
+
+fun readClips(dir: File): List<ClipOut> = stateJson.decodeFromString(File(dir, "clips.json").readText())
+
+fun readPosted(dir: File, p: Platform = Platform.INSTAGRAM): Map<String, PostRecord> =
+    File(dir, p.stateFile).takeIf { it.exists() }
+        ?.let { stateJson.decodeFromString<Map<String, PostRecord>>(it.readText()) } ?: emptyMap()
+
+fun writePosted(dir: File, posted: Map<String, PostRecord>, p: Platform = Platform.INSTAGRAM) =
+    File(dir, p.stateFile).writeText(stateJson.encodeToString(posted))
+
+/** Clips not posted to [p] yet whose .mp4 still exists (deleted = rejected), best score first. */
+fun unposted(dir: File, p: Platform = Platform.INSTAGRAM): List<ClipOut> {
+    val posted = readPosted(dir, p)
+    return readClips(dir).filter { File(dir, it.file).exists() && posted[it.file]?.mediaId == null }
+        .sortedWith(compareByDescending<ClipOut> { it.score }.thenBy { it.startSec })
+}
+
+fun attempts(dir: File, c: ClipOut, p: Platform = Platform.INSTAGRAM) = readPosted(dir, p)[c.file]?.attempts ?: 0
+fun gaveUp(dir: File, c: ClipOut, p: Platform = Platform.INSTAGRAM) = attempts(dir, c, p) >= MAX_ATTEMPTS
+
+/**
+ * Records one attempt at posting [c] to [p] (success when [mediaId] is set) and returns the new record.
+ * Tells you on Telegram when the clip just used up its last attempt.
+ */
+fun recordAttempt(dir: File, c: ClipOut, p: Platform, mediaId: String? = null, permalink: String? = null,
+                  error: String? = null, audio: String? = null): PostRecord {
+    val posted = readPosted(dir, p).toMutableMap()
+    val rec = posted[c.file] ?: PostRecord()
+    val r = if (mediaId != null) rec.copy(mediaId = mediaId, permalink = permalink, postedAt = Instant.now().toString(),
+        attempts = rec.attempts + 1, lastError = null, audio = audio)
+    else rec.copy(attempts = rec.attempts + 1, lastError = error)
+    posted[c.file] = r
+    writePosted(dir, posted, p)
+    if (mediaId == null) {
+        log("${p.label}: failed ${c.file} (attempt ${r.attempts}/$MAX_ATTEMPTS): $error" +
+            if (r.attempts >= MAX_ATTEMPTS) " — giving up on this clip" else " — retrying at the next posting time")
+        if (r.attempts >= MAX_ATTEMPTS) Telegram.notify("❌ <b>${p.label}</b>: gave up on <code>${Telegram.esc("${dir.name}/${c.file}")}</code> " +
+            "after $MAX_ATTEMPTS failed attempts.\n${Telegram.esc(error ?: "")}")
+    }
+    return r
 }
 
 data class QueueItem(val dir: File, val clip: ClipOut, val streamDate: LocalDate) {
@@ -62,22 +137,23 @@ fun streamDate(dir: File, zone: ZoneId): LocalDate =
         ?: Instant.ofEpochMilli(File(dir, "clips.json").lastModified()).atZone(zone).toLocalDate()
 
 /**
- * Everything waiting to be posted, in posting order. With [finish], folders with nothing left
- * (all posted, given up, expired or deleted) get POSTED.txt with a summary and leave the queue for good.
+ * Everything waiting to be posted to [p], in posting order. With [finish], folders with nothing left
+ * (all posted, given up, expired or deleted) get the platform's done-file and leave its queue for good.
  */
-fun postQueue(pc: PostConfig, now: ZonedDateTime = ZonedDateTime.now(pc.zone), finish: Boolean = false): List<QueueItem> {
+fun postQueue(p: Platform, pc: PostConfig, now: ZonedDateTime = ZonedDateTime.now(pc.zone), finish: Boolean = false): List<QueueItem> {
+    val skip = if (p == Platform.TIKTOK) TikTokSkip.names() else emptySet()
     val dirs = clipsDir().listFiles { f ->
-        f.isDirectory && File(f, "clips.json").exists() && !File(f, "POSTED.txt").exists() &&
-            (pc.autoPost || File(f, APPROVED_MARKER).exists())
+        f.isDirectory && File(f, "clips.json").exists() && !File(f, p.doneFile).exists() &&
+            (pc.autoPost || File(f, APPROVED_MARKER).exists()) && f.name !in skip
     } ?: return emptyList()
 
     val queue = mutableListOf<QueueItem>()
     for (dir in dirs.sortedWith(compareBy<File>({ streamDate(it, pc.zone) }, { it.name }))) {
         try {
             val date = streamDate(dir, pc.zone)
-            val items = unposted(dir).filter { !gaveUp(dir, it) }.map { QueueItem(dir, it, date) }
+            val items = unposted(dir, p).filter { !gaveUp(dir, it, p) }.map { QueueItem(dir, it, date) }
                 .filter { it.expiresAt(pc)?.isAfter(now) ?: true }
-            if (items.isEmpty() && finish) finishFolder(dir, pc, now) else queue += items
+            if (items.isEmpty() && finish) finishFolder(p, dir, pc, now) else queue += items
         } catch (e: Exception) {
             log("Queue: skipping ${dir.name}: ${e.message}")
         }
@@ -85,79 +161,131 @@ fun postQueue(pc: PostConfig, now: ZonedDateTime = ZonedDateTime.now(pc.zone), f
     return queue
 }
 
-/** Writes POSTED.txt: what happened to each clip. */
-private fun finishFolder(dir: File, pc: PostConfig, now: ZonedDateTime, cleared: Boolean = false) {
-    val posted = readPosted(dir)
+/** Writes the platform's done-file: what happened to each clip. */
+private fun finishFolder(p: Platform, dir: File, pc: PostConfig, now: ZonedDateTime, cleared: Boolean = false) {
+    val posted = readPosted(dir, p)
     val date = streamDate(dir, pc.zone)
     val lines = readClips(dir).sortedByDescending { it.score }.map { c ->
         val rec = posted[c.file]
         val status = when {
-            rec?.mediaId != null -> "posted ${rec.permalink ?: rec.mediaId}"
+            rec?.mediaId != null -> "posted ${rec.permalink ?: rec.mediaId}" + (rec.audio?.let { " ($it)" } ?: "")
             !File(dir, c.file).exists() -> "deleted, not posted"
-            gaveUp(dir, c) -> "failed $MAX_ATTEMPTS times: ${rec?.lastError}"
+            gaveUp(dir, c, p) -> "failed $MAX_ATTEMPTS times: ${rec?.lastError}"
             QueueItem(dir, c, date).expiresAt(pc)?.isAfter(now) == false -> "expired (score ${c.score} < $NEVER_EXPIRE_SCORE, older than ${pc.maxAgeDays} days)"
             cleared -> "cleared from the queue, not posted"
             else -> "not posted"
         }
         "${c.file} (${c.score}/10): $status"
     }
-    File(dir, "POSTED.txt").writeText("Posting finished ${Instant.now()}\n\n" + lines.joinToString("\n") + "\n")
-    File(dir, APPROVED_MARKER).delete()
-    log("Instagram: done with ${dir.name}")
+    File(dir, p.doneFile).writeText("${p.label} posting finished ${Instant.now()}\n\n" + lines.joinToString("\n") + "\n")
+    log("${p.label}: done with ${dir.name}")
 }
 
 /**
- * `queue clear`: drops everything waiting now, so only VODs clipped from now on get posted.
- * Each folder gets POSTED.txt (delete it to put the folder back in the queue); `post <folder>` still works.
+ * `queue clear`: drops everything waiting for [p] now, so only VODs clipped from now on get posted there.
+ * Each folder gets the done-file (delete it to put the folder back in the queue); posting a folder by hand still works.
  */
-fun clearQueue(pc: PostConfig) {
+fun clearQueue(p: Platform, pc: PostConfig) {
     val now = ZonedDateTime.now(pc.zone)
-    val byFolder = postQueue(pc, now).groupBy { it.dir }
-    if (byFolder.isEmpty()) return println("The queue is already empty.")
+    val byFolder = postQueue(p, pc, now).groupBy { it.dir }
+    if (byFolder.isEmpty()) return println("The ${p.label} queue is already empty.")
     for ((dir, items) in byFolder) {
-        finishFolder(dir, pc, now, cleared = true)
+        finishFolder(p, dir, pc, now, cleared = true)
         println("Cleared ${items.size} clip(s) from ${dir.name}")
     }
-    println("\nThe queue is empty: only VODs clipped from now on will be posted.")
-    println("To put a folder back: delete its POSTED.txt. To post one clip anyway: post <folder>.")
+    println("\nThe ${p.label} queue is empty: only VODs clipped from now on will be posted there.")
+    println("To put a folder back: delete its ${p.doneFile}. To post one clip anyway: ${manualPostCmd(p)} <folder>.")
 }
 
-/** Posts the first clip in the queue (one per posting time). */
-fun postNext(ig: Instagram, pc: PostConfig) {
-    val next = postQueue(pc, finish = true).firstOrNull() ?: return log("Instagram: posting time, but the queue is empty")
-    try {
-        ig.account() // a bad token is not the clip's fault: don't burn one of its attempts
-    } catch (e: Exception) {
-        return log("Instagram: can't post, token problem (fix IG_ACCESS_TOKEN): ${e.message}")
+fun manualPostCmd(p: Platform) = if (p == Platform.TIKTOK) "tiktok post" else "post"
+
+/** Posts the first clip in [poster]'s queue (one per posting time). */
+fun postNext(poster: Poster, pc: PostConfig) {
+    val p = poster.platform
+    val next = postQueue(p, pc, finish = true).firstOrNull() ?: return log("${p.label}: posting time, but the queue is empty")
+    if (!isReady(poster)) return
+    poster.postClip(next.dir, next.clip)
+    postQueue(p, pc, finish = true) // close the folder right away if that was its last clip
+    logQueue(p, pc)
+}
+
+/**
+ * Manual posting: the folder's next clip not yet on [poster]'s platform (best score first), or all of them with
+ * [all] (5 minutes apart). Ignores the queue, expiry and the attempt limit, since you asked for it explicitly.
+ */
+fun postFolder(poster: Poster, dir: File, all: Boolean) {
+    val p = poster.platform
+    poster.ready() // token problems throw here, before any clip burns an attempt
+    val todo = unposted(dir, p)
+    if (todo.isEmpty()) return log("${p.label}: nothing left to post in ${dir.name}")
+    for (c in if (all) todo else todo.take(1)) {
+        if (poster.postClip(dir, c) == PostResult.PAUSED) break
     }
-    ig.postClip(next.dir, next.clip)
-    postQueue(pc, finish = true) // close the folder right away if that was its last clip
-    logQueue(pc)
+    val left = unposted(dir, p).size
+    log("${p.label}: ${dir.name}: $left clip(s) left" + if (left > 0 && !all) " (run again for the next one, or add --all)" else "")
 }
 
-/** `queue` command: what will be posted when. Assumes every post succeeds. */
-fun printQueue(pc: PostConfig) {
-    val now = ZonedDateTime.now(pc.zone)
-    val q = postQueue(pc, now)
-    println(if (pc.times.isEmpty()) "Scheduled posting is OFF (POST_TIMES=off). Post by hand with: post <folder>"
-        else "Posting at ${pc.times.joinToString(", ")} (${pc.zone}), one Reel each. " +
-            "Clips under $NEVER_EXPIRE_SCORE/10 expire ${pc.maxAgeDays} days after the stream" +
-            if (pc.maxAgeDays <= 0) " (never: POST_MAX_AGE_DAYS=0)" else ".")
-    if (!pc.autoPost) println("AUTO_POST=false: only folders with an $APPROVED_MARKER file are queued.")
-    if (q.isEmpty()) return println("\nThe queue is empty.")
-    println()
-    queueLines(pc, q, now, captions = true).forEach(::println)
+/** A bad token is not the clip's fault: check it first so no clip burns an attempt. Tells you on Telegram. */
+fun isReady(poster: Poster): Boolean {
+    val p = poster.platform
+    return try {
+        poster.ready()
+        true
+    } catch (e: Exception) {
+        val fix = if (p == Platform.TIKTOK) "run tiktok-login" else "fix IG_ACCESS_TOKEN"
+        log("${p.label}: can't post, token problem ($fix): ${e.message}")
+        TokenAlert.problem(p, "🔑 <b>${p.label}</b>: can't post, token problem ($fix).\n${Telegram.esc(e.message ?: "")}")
+        false
+    }
 }
 
-/** Logs the queue (service start, after each Reel). Never throws: it's only informational. */
-fun logQueue(pc: PostConfig) {
+/**
+ * `queue post [N|all]`: posts the next [n] clips in [poster]'s queue right now (5 minutes apart), without waiting
+ * for the posting times. The schedule carries on as usual with whatever is left.
+ */
+fun postFromQueue(poster: Poster, pc: PostConfig, n: Int) {
+    val p = poster.platform
+    if (!isReady(poster)) return
+    var done = 0
+    while (done < n) {
+        val next = postQueue(p, pc, finish = true).firstOrNull() ?: break
+        val r = poster.postClip(next.dir, next.clip)
+        postQueue(p, pc, finish = true) // close the folder right away if that was its last clip
+        done++
+        if (r == PostResult.PAUSED) break
+    }
+    log(if (done == 0) "${p.label} queue: nothing to post" else "${p.label} queue: done, $done ${p.noun}(s) attempted")
+    logQueue(p, pc)
+}
+
+/** `queue` command: what will be posted when, per platform. Assumes every post succeeds. */
+fun printQueue(platforms: List<Platform>) {
+    platforms.forEachIndexed { i, p ->
+        val pc = PostConfig.fromEnv(p)
+        val now = ZonedDateTime.now(pc.zone)
+        val q = postQueue(p, pc, now)
+        if (i > 0) println()
+        println("=== ${p.label} ===")
+        println(if (pc.times.isEmpty()) "Scheduled posting is OFF (${p.timesVar}=off). Post by hand with: ${manualPostCmd(p)} <folder>"
+            else "Posting at ${pc.times.joinToString(", ")} (${pc.zone}), one ${p.noun} each. " +
+                "Clips under $NEVER_EXPIRE_SCORE/10 expire ${pc.maxAgeDays} days after the stream" +
+                if (pc.maxAgeDays <= 0) " (never: POST_MAX_AGE_DAYS=0)" else ".")
+        if (!pc.autoPost) println("AUTO_POST=false: only folders with an $APPROVED_MARKER file are queued.")
+        if (p == Platform.TIKTOK) TikTokPause.reason()?.let { println("⏸ PAUSED: $it") }
+        if (q.isEmpty()) println("\nThe queue is empty.")
+        else { println(); queueLines(pc, q, now, captions = true).forEach(::println) }
+    }
+}
+
+/** Logs [p]'s queue (service start, after each post). Never throws: it's only informational. */
+fun logQueue(p: Platform, pc: PostConfig) {
     try {
         val now = ZonedDateTime.now(pc.zone)
-        val q = postQueue(pc, now)
-        if (q.isEmpty()) return log("Queue: empty")
-        log("Queue: ${q.size} clip(s) waiting:\n" + queueLines(pc, q, now, captions = false).joinToString("\n"))
+        val q = postQueue(p, pc, now)
+        if (q.isEmpty()) return log("${p.label} queue: empty")
+        log("${p.label} queue: ${q.size} clip(s) waiting:\n" + queueLines(pc, q, now, captions = false).joinToString("\n"))
     } catch (e: Exception) {
-        log("Queue: can't list it: ${e.message}")
+        log("${p.label} queue: can't list it: ${e.message}")
     }
 }
 
@@ -185,21 +313,36 @@ private fun queueLines(pc: PostConfig, q: List<QueueItem>, now: ZonedDateTime, c
 }
 
 /**
- * At least [POST_GAP] between two Reels, also between the service and a manual `post` run
+ * At least [POST_GAP] between two posts to the same platform, also between the service and a manual run
  * (separate processes), via a timestamp file in the clips folder.
  */
-object PostGap {
-    private val file get() = File(clipsDir(), ".last_post")
+class PostGap(private val p: Platform) {
+    private val file get() = File(clipsDir(), if (p == Platform.INSTAGRAM) ".last_post" else ".last_post_${p.name.lowercase()}")
 
     fun waitTurn() {
         val last = runCatching { Instant.parse(file.readText().trim()) }.getOrNull() ?: return
         val wait = Duration.between(Instant.now(), last.plus(POST_GAP))
         if (wait.isNegative || wait.isZero) return
-        log("Instagram: waiting ${wait.toSeconds()}s (${POST_GAP.toMinutes()} minutes between Reels)…")
+        log("${p.label}: waiting ${wait.toSeconds()}s (${POST_GAP.toMinutes()} minutes between ${p.noun}s)…")
         Thread.sleep(wait.toMillis())
     }
 
     fun markPosted() {
         runCatching { clipsDir().mkdirs(); file.writeText(Instant.now().toString()) }
+    }
+}
+
+/**
+ * Token-problem alerts on Telegram: one message per platform per day while the problem lasts,
+ * not one per posting time. Kept in memory: a restart may repeat it once, which is fine.
+ */
+object TokenAlert {
+    private val last = mutableMapOf<Platform, Instant>()
+
+    fun problem(p: Platform, html: String) {
+        val prev = last[p]
+        if (prev != null && Duration.between(prev, Instant.now()) < Duration.ofDays(1)) return
+        last[p] = Instant.now()
+        Telegram.notify(html)
     }
 }

@@ -205,6 +205,13 @@ fun fetchVod(cfg: Config, which: String, force: Boolean): File {
     return file
 }
 
+/** The VOD a clips folder was made from: same name, or with a `_2`, `_3`… re-run suffix removed. */
+fun vodForClipFolder(cfg: Config, dir: File): File? {
+    val names = listOf(dir.name, dir.name.replace(Regex("_\\d+$"), "")).distinct()
+    val vods = cfg.downloadDir.listFiles { f -> f.isFile && f.extension.lowercase() in setOf("mp4", "mkv", "webm") }.orEmpty()
+    return names.firstNotNullOfOrNull { n -> vods.firstOrNull { it.nameWithoutExtension.take(100) == n } }
+}
+
 fun downloadedVod(cfg: Config, b: Broadcast): File? =
     cfg.downloadDir.listFiles { f -> f.extension == "mp4" && f.nameWithoutExtension.endsWith("_${b.id}") }?.firstOrNull()
 
@@ -215,6 +222,28 @@ fun command(args: Array<String>) {
         val clipper = Clipper(clipConfigWithMax(rest))
         if (rest.isEmpty()) error("Usage: clip [--max N] <video.mp4> [more.mp4 ...]")
         rest.forEach { clipper.process(File(it), newRun = true) }
+        return
+    }
+    // Re-render horizontal clips with the current CLIP_ZOOM: ps5-vod-fetcher rezoom [clips folder...]
+    // (no folder = every folder still in the posting queue)
+    if (args.firstOrNull() == "rezoom") {
+        val cfg = Config()
+        val clipper = Clipper(ClipConfig())
+        val dirs = args.drop(1).map { File(it) }.ifEmpty {
+            clipsDir().listFiles { f -> f.isDirectory && File(f, "clips.json").exists() && !File(f, "POSTED.txt").exists() }
+                ?.sortedBy { it.name }.orEmpty()
+        }
+        if (dirs.isEmpty()) return println("No clip folders to re-render (the posting queue is empty).")
+        var total = 0
+        for (dir in dirs) {
+            if (!File(dir, "clips.json").exists()) { log("${dir.name}: no clips.json, skipped"); continue }
+            val vod = vodForClipFolder(cfg, dir)
+                ?: run { log("${dir.name}: the VOD is no longer in ${cfg.downloadDir.path} (deleted after VOD_RETENTION_DAYS?), skipped"); null }
+                ?: continue
+            log("${dir.name}: re-rendering from ${vod.name}…")
+            total += clipper.rerender(dir, vod)
+        }
+        log("Done: $total clip(s) re-rendered with CLIP_ZOOM=${ClipConfig().zoom}")
         return
     }
     // Numbered list of your finished streams (newest first): ps5-vod-fetcher list
@@ -263,26 +292,99 @@ fun command(args: Array<String>) {
         val ig = Instagram.fromEnv() ?: error("Set IG_ACCESS_TOKEN to post to Instagram")
         val (_, username) = ig.account()
         log("Instagram: posting as @$username")
-        dirs.forEach { ig.postFolder(File(it), all) }
+        dirs.forEach { postFolder(ig, File(it), all) }
         return
     }
-    // What gets posted when: ps5-vod-fetcher queue
-    // Drop everything waiting, post only new VODs from now on: ps5-vod-fetcher queue clear
+    // What gets posted when (both platforms): ps5-vod-fetcher queue
+    // Drop everything waiting, post only new VODs from now on: ps5-vod-fetcher queue clear [--ig|--tiktok]
+    // Post the next N queued clips now instead of waiting for their time: ps5-vod-fetcher queue post [N|all] [--ig|--tiktok]
+    // Without a flag, clear/post act on Instagram only (as before TikTok existed).
     if (args.firstOrNull() == "queue") {
-        return when (args.getOrNull(1)) {
-            null -> printQueue(PostConfig.fromEnv())
-            "clear" -> clearQueue(PostConfig.fromEnv())
-            else -> error("Usage: queue | queue clear")
+        val usage = "Usage: queue | queue clear [--ig|--tiktok] | queue post [N|all] [--ig|--tiktok]"
+        val rest = args.drop(1).toMutableList()
+        val p = if (rest.remove(Platform.TIKTOK.flag)) Platform.TIKTOK else { rest.remove(Platform.INSTAGRAM.flag); Platform.INSTAGRAM }
+        return when (rest.getOrNull(0)) {
+            null -> printQueue(listOfNotNull(Platform.INSTAGRAM, Platform.TIKTOK.takeIf { TikTok.fromEnv() != null }))
+            "clear" -> clearQueue(p, PostConfig.fromEnv(p))
+            "post" -> {
+                val n = when (val a = rest.getOrNull(1)) {
+                    null -> 1
+                    "all" -> Int.MAX_VALUE
+                    else -> a.toIntOrNull()?.takeIf { it > 0 } ?: error(usage)
+                }
+                postFromQueue(poster(p), PostConfig.fromEnv(p), n)
+            }
+            else -> error(usage)
         }
     }
+    // Log in to TikTok (once; again after ~180 days): ps5-vod-fetcher tiktok-login [pasted redirect URL]
+    if (args.firstOrNull() == "tiktok-login") {
+        val tt = TikTok.fromEnv() ?: error("Set TIKTOK_CLIENT_KEY and TIKTOK_CLIENT_SECRET first (README → TikTok)")
+        val pasted = args.getOrNull(1) ?: run {
+            println("1. Open this in a browser and allow access:\n\n${tt.loginUrl()}\n")
+            println("2. The browser then shows \"can't connect\" (that's expected). Copy the WHOLE address from its address bar.")
+            print("3. Paste it here and press Enter: ")
+            System.out.flush()
+            readlnOrNull()?.takeIf { it.isNotBlank() }
+                ?: return println("\nNo input (run without -it?). Finish with: tiktok-login '<pasted URL>'")
+        }
+        tt.finishLogin(pasted)
+        log("TikTok: logged in as ${tt.displayName()}; login valid for ${tt.loginDaysLeft()} days")
+        return
+    }
+    // Check the TikTok login: ps5-vod-fetcher tiktok-check
+    if (args.firstOrNull() == "tiktok-check") {
+        val tt = TikTok.fromEnv() ?: error("Set TIKTOK_CLIENT_KEY and TIKTOK_CLIENT_SECRET first")
+        log("TikTok login OK: ${tt.displayName()}; run tiktok-login again within ${tt.loginDaysLeft()} days")
+        TikTokPause.reason()?.let { log("TikTok is PAUSED: $it") }
+        return
+    }
+    // Real draft in your inbox, nothing recorded: ps5-vod-fetcher tiktok-test <video> [--safe]
+    if (args.firstOrNull() == "tiktok-test") {
+        val tt = TikTok.fromEnv() ?: error("Set TIKTOK_CLIENT_KEY and TIKTOK_CLIENT_SECRET first")
+        val video = args.drop(1).firstOrNull { !it.startsWith("--") } ?: error("Usage: tiktok-test <video.mp4> [--safe]")
+        try { tt.testUpload(File(video), "--safe" in args) } catch (e: Exception) { log("TikTok test: FAILED: ${e.message}") }
+        return
+    }
+    // Send to your TikTok inbox now: ps5-vod-fetcher tiktok post <clips folder> [more folders ...] [--all]
+    if (args.firstOrNull() == "tiktok") {
+        if (args.getOrNull(1) != "post") error("Usage: tiktok post <clips folder> [more folders ...] [--all]")
+        val all = "--all" in args
+        val dirs = args.drop(2).filter { it != "--all" }
+        if (dirs.isEmpty()) error("Usage: tiktok post <clips folder> [more folders ...] [--all]")
+        val tt = poster(Platform.TIKTOK)
+        dirs.forEach { postFolder(tt, File(it), all) }
+        return
+    }
+    // Find your Telegram chat id / send a test message: ps5-vod-fetcher telegram-setup
+    if (args.firstOrNull() == "telegram-setup") return Telegram.setup()
     // Check the Instagram token: ps5-vod-fetcher ig-check
     if (args.firstOrNull() == "ig-check") {
         val ig = Instagram.fromEnv() ?: error("Set IG_ACCESS_TOKEN first")
         val (id, username) = ig.account()
         log("Instagram token OK: @$username (account id $id)")
+        log("Instagram publishing limit: " + runCatching { ig.publishingLimit() }.getOrElse { "can't read it: ${it.message}" })
         return
     }
-    error("Unknown command '${args.first()}'. Use: list | download <n|id|link> [--force] | clip-vod <n|id|link> [--max N] [--force] | clip [--max N] <video...> | post <clips folder...> [--all] | queue [clear] | ig-check")
+    // Upload without publishing, to see what Instagram rejects: ps5-vod-fetcher ig-test <video> [--safe|--mute]
+    if (args.firstOrNull() == "ig-test") {
+        val ig = Instagram.fromEnv() ?: error("Set IG_ACCESS_TOKEN first")
+        val video = args.drop(1).firstOrNull { !it.startsWith("--") } ?: error("Usage: ig-test <video.mp4> [--safe|--mute]")
+        val variant = when {
+            "--mute" in args -> "mute"
+            "--safe" in args -> "safe"
+            else -> ""
+        }
+        try { ig.testUpload(File(video), variant) } catch (e: Exception) { log("Instagram test: FAILED: ${e.message}") }
+        return
+    }
+    error("Unknown command '${args.first()}'. Use: list | rezoom [clips folder...] | download <n|id|link> [--force] | clip-vod <n|id|link> [--max N] [--force] | clip [--max N] <video...> | post <clips folder...> [--all] | queue [clear | post [N|all]] [--ig|--tiktok] | ig-check | ig-test <video> [--safe|--mute] | tiktok-login | tiktok-check | tiktok-test <video> [--safe] | tiktok post <clips folder...> [--all] | telegram-setup")
+}
+
+/** The configured poster for [p], or an error saying what to set. */
+fun poster(p: Platform): Poster = when (p) {
+    Platform.INSTAGRAM -> Instagram.fromEnv() ?: error("Set IG_ACCESS_TOKEN first")
+    Platform.TIKTOK -> TikTok.fromEnv() ?: error("Set TIKTOK_CLIENT_KEY and TIKTOK_CLIENT_SECRET first (README → TikTok)")
 }
 
 // ---------- Service: fetch + clip (daily or polling), post one Reel per posting time ----------
@@ -305,19 +407,32 @@ fun service() {
         else -> "Instagram: one Reel at ${pc.times.joinToString(", ")} ${pc.zone}, best clips first, oldest VOD first" +
             (if (pc.autoPost) "" else " (only folders with an $APPROVED_MARKER file)") + ". See the plan with `queue`."
     })
-    val posting = ig != null && pc.times.isNotEmpty()
-    logQueue(pc)
+    val tt = TikTok.fromEnv()
+    val tpc = PostConfig.fromEnv(Platform.TIKTOK)
+    log(when {
+        tt == null -> "TikTok OFF (set TIKTOK_CLIENT_KEY / TIKTOK_CLIENT_SECRET and run tiktok-login to enable)"
+        tpc.times.isEmpty() -> "TikTok: scheduled drafts OFF (TIKTOK_TIMES=off), send by hand with `tiktok post <folder>`"
+        else -> "TikTok: one inbox draft at ${tpc.times.joinToString(", ")} ${tpc.zone}, caption to Telegram" +
+            if (Telegram.enabled) "" else " (Telegram NOT set up: you won't get the captions)"
+    })
+    log(if (Telegram.enabled) "Telegram notifications ON" else "Telegram notifications OFF (set TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID)")
+
+    /** One posting schedule per platform; lastCheck = when we last looked for a due posting time. */
+    class Schedule(val poster: Poster, val pc: PostConfig, var lastCheck: ZonedDateTime)
+    val schedules = listOfNotNull(
+        ig?.takeIf { pc.times.isNotEmpty() }?.let { Schedule(it, pc, ZonedDateTime.now(pc.zone)) },
+        tt?.takeIf { tpc.times.isNotEmpty() }?.let { Schedule(it, tpc, ZonedDateTime.now(tpc.zone)) },
+    )
+    logQueue(Platform.INSTAGRAM, pc)
+    if (tt != null) logQueue(Platform.TIKTOK, tpc)
 
     var nextFetch = if (cfg.runAt != null) nextAt(cfg.runAt, cfg.runZone) else ZonedDateTime.now(cfg.runZone)
-    var lastSlotCheck = ZonedDateTime.now(pc.zone)
     while (true) {
-        val nextSlot = if (posting) pc.nextSlotAfter(lastSlotCheck) else null
-        val wake = listOfNotNull(nextFetch, nextSlot).minOrNull()!!
+        val slots = schedules.mapNotNull { s -> s.pc.nextSlotAfter(s.lastCheck)?.let { s to it } }
+        val wake = (listOf(nextFetch) + slots.map { it.second }).minOrNull()!!
         val wait = Duration.between(ZonedDateTime.now(), wake)
-        if (wait.toMinutes() >= 1) log("Next: " + listOfNotNull(
-            "fetch ${nextFetch.withZoneSameInstant(cfg.runZone).toLocalDateTime()}",
-            nextSlot?.let { "post ${it.toLocalDateTime()}" },
-        ).joinToString(", "))
+        if (wait.toMinutes() >= 1) log("Next: " + (listOf("fetch ${nextFetch.withZoneSameInstant(cfg.runZone).toLocalDateTime()}") +
+            slots.map { (s, t) -> "${s.poster.platform.label} ${t.toLocalDateTime()}" }).joinToString(", "))
         if (!wait.isNegative) Thread.sleep(wait.toMillis())
 
         if (!ZonedDateTime.now().isBefore(nextFetch)) {
@@ -325,12 +440,12 @@ fun service() {
             nextFetch = if (cfg.runAt != null) nextAt(cfg.runAt, cfg.runZone)
                 else ZonedDateTime.now(cfg.runZone).plusSeconds(cfg.pollSeconds)
         }
-        if (posting) {
-            // A posting time passed (maybe while clipping ran): post one Reel. Missed times don't pile up.
-            val now = ZonedDateTime.now(pc.zone)
-            val due = pc.nextSlotAfter(lastSlotCheck)?.let { !it.isAfter(now) } == true
-            lastSlotCheck = now
-            if (due) try { postNext(ig!!, pc) } catch (e: Exception) { log("Instagram: error: ${e.message}") }
+        for (s in schedules) {
+            // A posting time passed (maybe while clipping ran): post one clip. Missed times don't pile up.
+            val now = ZonedDateTime.now(s.pc.zone)
+            val due = s.pc.nextSlotAfter(s.lastCheck)?.let { !it.isAfter(now) } == true
+            s.lastCheck = now
+            if (due) try { postNext(s.poster, s.pc) } catch (e: Exception) { log("${s.poster.platform.label}: error: ${e.message}") }
         }
     }
 }

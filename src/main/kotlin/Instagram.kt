@@ -21,6 +21,8 @@ import java.time.Instant
 private const val IG_API = "https://graph.instagram.com/v27.0"
 private const val FB_API = "https://graph.facebook.com/v27.0"
 const val MAX_ATTEMPTS = 3
+/** Upload tries per posting attempt (a fresh container each time), see [Instagram.postReel]. */
+const val UPLOAD_TRIES = 2
 const val APPROVED_MARKER = "APPROVED"
 
 private val igJson = Json { ignoreUnknownKeys = true; prettyPrint = true }
@@ -35,9 +37,16 @@ private val igJson = Json { ignoreUnknownKeys = true; prettyPrint = true }
     val postedAt: String? = null,
     val attempts: Int = 0,
     val lastError: String? = null,
+    /** What was done to get it accepted ("re-encoded" or "muted"); null = posted as rendered. */
+    val audio: String? = null,
 )
 
-class Instagram(private val envToken: String, private val tokenFile: File) {
+class Instagram(private val envToken: String, private val tokenFile: File) : Poster {
+    override val platform = Platform.INSTAGRAM
+    private val gap = PostGap(Platform.INSTAGRAM)
+
+    override fun ready() { account() }
+
     companion object {
         fun fromEnv(): Instagram? = System.getenv("IG_ACCESS_TOKEN")?.trim()?.takeIf { it.isNotEmpty() }?.let {
             Instagram(it, File(System.getenv("IG_TOKEN_FILE") ?: "./ig_token.json"))
@@ -51,6 +60,9 @@ class Instagram(private val envToken: String, private val tokenFile: File) {
     private val fbAppSecret = System.getenv("FB_APP_SECRET")?.trim()?.takeIf { it.isNotEmpty() }
 
     private val http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(30)).build()
+    // Video bytes go over HTTP/1.1: rupload.facebook.com intermittently answers ProcessingFailedError to large HTTP/2 bodies
+    private val uploadHttp = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1)
+        .connectTimeout(Duration.ofSeconds(30)).build()
     private var account: Pair<String, String>? = null // user_id, username
 
     // ---------- token (long-lived = 60 days; refreshed weekly so it never lapses) ----------
@@ -105,98 +117,168 @@ class Instagram(private val envToken: String, private val tokenFile: File) {
         return ig.str("id") to ig.str("username")
     }
 
+    /** How many API posts the account used in the last 24 h and its limit (`ig-check`). */
+    fun publishingLimit(): String {
+        val (igId, _) = account()
+        val r = getJson("$api/$igId/content_publishing_limit?fields=config,quota_usage&access_token=${enc(token())}")
+        val d = r["data"]?.jsonArray?.firstOrNull()?.jsonObject ?: return r.toString()
+        val total = d["config"]?.jsonObject?.get("quota_total")?.jsonPrimitive?.content ?: "?"
+        return "${d["quota_usage"]?.jsonPrimitive?.content ?: "?"} of $total posts used in the last 24 h"
+    }
+
     // ---------- publish one Reel from a local file ----------
-    /** Returns media id + permalink. Upload goes straight from disk (resumable upload) — no public URL needed. */
-    fun postReel(video: File, caption: String): Pair<String, String?> {
+    /** A video file to try, and what was done to its sound (null = the clip as rendered). */
+    private class Variant(val file: File, val audio: String?, val temp: Boolean)
+
+    /** Instagram refused this file (upload 4xx, or processing ERROR): try the next variant. */
+    private class Rejected(msg: String) : IllegalStateException(msg)
+
+    /**
+     * Uploads straight from disk (resumable upload, no public URL needed) and publishes.
+     * If Instagram refuses the clip, it tries a re-encoded copy (fixes format problems), then a muted one
+     * (game music Instagram won't take). Returns media id, permalink and what was done (null = nothing).
+     */
+    fun postReel(video: File, caption: String): Triple<String, String?, String?> {
         val tok = token()
         val (igId, _) = account()
-
-        // 1. container
-        val container = postForm(
-            "$api/$igId/media",
-            mapOf(
-                "media_type" to "REELS",
-                "upload_type" to "resumable",
-                "caption" to caption,
-                "share_to_feed" to "true",
-                "access_token" to tok,
-            ),
-        )
-        val containerId = container.str("id")
-        val uploadUri = container["uri"]?.jsonPrimitive?.content
-            ?: "https://rupload.facebook.com/ig-api-upload/v27.0/$containerId"
-
-        // 2. upload the bytes
-        val up = http.send(
-            HttpRequest.newBuilder(URI(uploadUri))
-                .timeout(Duration.ofMinutes(10))
-                .header("Authorization", "OAuth $tok")
-                .header("offset", "0")
-                .header("file_size", video.length().toString())
-                .POST(HttpRequest.BodyPublishers.ofFile(video.toPath()))
-                .build(),
-            HttpResponse.BodyHandlers.ofString(),
-        )
-        check(up.statusCode() == 200) { "upload failed (${up.statusCode()}): ${up.body()}" }
-
-        // 3. wait for Instagram to process it
-        val deadline = Instant.now().plus(Duration.ofMinutes(10))
-        while (true) {
-            val s = getJson("$api/$containerId?fields=status_code,status&access_token=${enc(tok)}")
-            when (val code = s["status_code"]?.jsonPrimitive?.content) {
-                "FINISHED" -> break
-                "ERROR", "EXPIRED" -> error("Instagram rejected the video ($code): ${s["status"]?.jsonPrimitive?.content}")
-                else -> check(Instant.now().isBefore(deadline)) { "processing timed out (last status: $code)" }
+        var containerId: String? = null
+        var audio: String? = null
+        var lastError = ""
+        for (make in variants(video)) {
+            val v = try { make() } catch (e: Exception) { log("Instagram: ${e.message}"); continue }
+            try {
+                if (v.audio != null) log("Instagram: trying ${video.name} ${v.audio}…")
+                val id = upload(v.file, caption, tok, igId, if (v.audio == null) UPLOAD_TRIES else 1)
+                waitProcessed(id, tok)
+                containerId = id
+                audio = v.audio
+                break
+            } catch (e: Rejected) {
+                lastError = e.message ?: "rejected"
+                log("Instagram: $lastError")
+            } finally {
+                if (v.temp) v.file.delete()
             }
-            Thread.sleep(15_000)
         }
+        checkNotNull(containerId) { "Instagram refused every version: $lastError" }
 
-        // 4. publish
         val mediaId = postForm("$api/$igId/media_publish", mapOf("creation_id" to containerId, "access_token" to tok)).str("id")
         val permalink = runCatching {
             getJson("$api/$mediaId?fields=permalink&access_token=${enc(tok)}")["permalink"]?.jsonPrimitive?.content
         }.getOrNull()
-        return mediaId to permalink
+        return Triple(mediaId, permalink, audio)
+    }
+
+    /** The versions of [video] to try, made lazily (each one only when the previous was refused). */
+    private fun variants(video: File): List<() -> Variant> = listOf(
+        { Variant(video, null, temp = false) },
+        { Variant(reencode(video), "re-encoded", temp = true) },
+        { Variant(muted(video), "muted", temp = true) },
+    )
+
+    private fun waitProcessed(containerId: String, tok: String) {
+        val deadline = Instant.now().plus(Duration.ofMinutes(10))
+        while (true) {
+            val s = getJson("$api/$containerId?fields=status_code,status&access_token=${enc(tok)}")
+            when (val code = s["status_code"]?.jsonPrimitive?.content) {
+                "FINISHED" -> return
+                "ERROR", "EXPIRED" -> throw Rejected("Instagram rejected the video ($code): ${s["status"]?.jsonPrimitive?.content}")
+                else -> check(Instant.now().isBefore(deadline)) { "processing timed out (last status: $code)" }
+            }
+            Thread.sleep(15_000)
+        }
+    }
+
+    /**
+     * `ig-test`: uploads [video] and waits for Instagram to process it, but does NOT publish
+     * (the unpublished container expires by itself). [variant]: "" as is, "safe" or "mute".
+     */
+    fun testUpload(video: File, variant: String) {
+        val tok = token()
+        val (igId, _) = account()
+        val file = when (variant) {
+            "" -> video
+            "safe" -> reencode(video)
+            "mute" -> muted(video)
+            else -> error("unknown variant '$variant'")
+        }
+        try {
+            log("Instagram test: uploading ${video.name}${if (variant.isEmpty()) "" else " ($variant)"}, ${file.length() / 1024} KB, not publishing…")
+            val id = upload(file, "test", tok, igId, 1)
+            log("Instagram test: upload OK, waiting for processing…")
+            waitProcessed(id, tok)
+            log("Instagram test: OK, Instagram accepted it (not published)")
+        } finally {
+            if (file != video) file.delete()
+        }
+    }
+
+    /** Creates a Reel container and uploads [video] into it, up to [tries] times. Returns the container id. */
+    private fun upload(video: File, caption: String, tok: String, igId: String, tries: Int): String {
+        var containerId = ""
+        for (attempt in 1..tries) {
+            val container = postForm(
+                "$api/$igId/media",
+                mapOf(
+                    "media_type" to "REELS",
+                    "upload_type" to "resumable",
+                    "caption" to caption,
+                    "share_to_feed" to "true",
+                    "access_token" to tok,
+                ),
+            )
+            containerId = container.str("id")
+            val uploadUri = container["uri"]?.jsonPrimitive?.content
+                ?: "https://rupload.facebook.com/ig-api-upload/v27.0/$containerId"
+
+            val up = try {
+                uploadHttp.send(
+                    HttpRequest.newBuilder(URI(uploadUri))
+                        .timeout(Duration.ofMinutes(10))
+                        .header("Authorization", "OAuth $tok")
+                        .header("offset", "0")
+                        .header("file_size", video.length().toString())
+                        .header("Content-Type", "application/octet-stream")
+                        .POST(HttpRequest.BodyPublishers.ofFile(video.toPath()))
+                        .build(),
+                    HttpResponse.BodyHandlers.ofString(),
+                ).let { it.statusCode() to it.body() }
+            } catch (e: java.io.IOException) {
+                0 to (e.message ?: e.javaClass.simpleName)
+            }
+            if (up.first == 200) break
+            val msg = "upload failed (${up.first}): ${up.second}"
+            if (attempt == tries) {
+                // 4xx = Instagram refused this file (try another version); else network/server trouble (try later)
+                if (up.first in 400..499) throw Rejected(msg) else error(msg)
+            }
+            log("Instagram: $msg — new try in ${attempt * 30}s ($attempt/$tries)")
+            Thread.sleep(attempt * 30_000L)
+        }
+        return containerId
     }
 
     /**
      * Posts one clip and records the result in posted.json (a failure counts as an attempt).
      * Waits until [POST_GAP] has passed since the previous Reel, also across processes (see [PostGap]).
      */
-    fun postClip(dir: File, c: ClipOut): Boolean {
-        PostGap.waitTurn()
-        val posted = readPosted(dir).toMutableMap()
-        val rec = posted[c.file] ?: PostRecord()
+    override fun postClip(dir: File, c: ClipOut): PostResult {
+        gap.waitTurn()
         log("Instagram: posting ${dir.name}/${c.file} (score ${c.score}/10)…")
         try {
-            val (mediaId, link) = postReel(File(dir, c.file), caption(c))
-            posted[c.file] = rec.copy(mediaId = mediaId, permalink = link, postedAt = Instant.now().toString(),
-                attempts = rec.attempts + 1, lastError = null)
-            log("Instagram: posted ${c.file} → ${link ?: mediaId}")
-            return true
+            val (mediaId, link, audio) = postReel(File(dir, c.file), caption(c))
+            recordAttempt(dir, c, platform, mediaId = mediaId, permalink = link, audio = audio)
+            log("Instagram: posted ${c.file}${audio?.let { " ($it)" } ?: ""} → ${link ?: mediaId}")
+            if (audio != null) Telegram.notify("🔇 <b>Instagram</b> took <code>${Telegram.esc("${dir.name}/${c.file}")}</code> " +
+                "only <b>$audio</b>.\n${Telegram.esc(link ?: mediaId)}\n" +
+                "To post it with music, delete that Reel and post the clip by hand from the app.")
+            return PostResult.POSTED
         } catch (e: Exception) {
-            val r = rec.copy(attempts = rec.attempts + 1, lastError = e.message)
-            posted[c.file] = r
-            log("Instagram: failed ${c.file} (attempt ${r.attempts}/$MAX_ATTEMPTS): ${e.message}" +
-                if (r.attempts >= MAX_ATTEMPTS) " — giving up on this clip" else " — retrying at the next posting time")
-            return false
+            recordAttempt(dir, c, platform, error = e.message)
+            return PostResult.FAILED
         } finally {
-            PostGap.markPosted()
-            writePosted(dir, posted)
+            gap.markPosted()
         }
-    }
-
-    /**
-     * Manual posting: the folder's next unposted clip (best score first), or all of them with [all]
-     * (5 minutes apart). Ignores expiry and the attempt limit, since you asked for it explicitly.
-     */
-    fun postFolder(dir: File, all: Boolean) {
-        account() // token problems throw here, before any clip burns an attempt
-        val todo = unposted(dir)
-        if (todo.isEmpty()) return log("Instagram: nothing left to post in ${dir.name}")
-        (if (all) todo else todo.take(1)).forEach { postClip(dir, it) }
-        val left = unposted(dir).size
-        log("Instagram: ${dir.name}: $left clip(s) left" + if (left > 0 && !all) " (run again for the next one, or add --all)" else "")
     }
 
     // ---------- http helpers ----------
@@ -228,21 +310,24 @@ class Instagram(private val envToken: String, private val tokenFile: File) {
 fun caption(c: ClipOut) = listOf(c.caption, cleanHashtags(c.hashtags).joinToString(" ") { "#$it" })
     .map { it.trim() }.filter { it.isNotEmpty() }.joinToString("\n\n").take(2200)
 
-// ---------- clips folder state ----------
-fun readClips(dir: File): List<ClipOut> = igJson.decodeFromString(File(dir, "clips.json").readText())
+// ---------- fallback versions (temp files, the caller deletes them); shared with TikTok ----------
+/** Safest upload settings for both platforms: 30 fps, lower bitrate, H.264 level 4.1, stereo AAC. */
+fun reencode(video: File) = ffmpegTo("safe-", "re-encoding", "-i", video.path,
+    "-vf", "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2,fps=30,format=yuv420p",
+    "-c:v", "libx264", "-profile:v", "high", "-level", "4.1", "-preset", "veryfast", "-crf", "23",
+    "-maxrate", "6M", "-bufsize", "12M", "-g", "60",
+    "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2")
 
-fun readPosted(dir: File): Map<String, PostRecord> = File(dir, "posted.json").takeIf { it.exists() }
-    ?.let { igJson.decodeFromString<Map<String, PostRecord>>(it.readText()) } ?: emptyMap()
+fun muted(video: File) = ffmpegTo("mute-", "removing the sound", "-i", video.path, "-c:v", "copy", "-an")
 
-fun writePosted(dir: File, posted: Map<String, PostRecord>) =
-    File(dir, "posted.json").writeText(igJson.encodeToString(posted))
-
-/** Clips not posted yet whose .mp4 still exists (deleted = rejected), best score first. */
-fun unposted(dir: File): List<ClipOut> {
-    val posted = readPosted(dir)
-    return readClips(dir).filter { File(dir, it.file).exists() && posted[it.file]?.mediaId == null }
-        .sortedWith(compareByDescending<ClipOut> { it.score }.thenBy { it.startSec })
+private fun ffmpegTo(prefix: String, what: String, vararg args: String): File {
+    val out = File.createTempFile(prefix, ".mp4")
+    val p = ProcessBuilder(listOf("ffmpeg", "-hide_banner", "-loglevel", "error", "-y") + args +
+        listOf("-movflags", "+faststart", out.path)).redirectErrorStream(true).start()
+    val output = p.inputStream.bufferedReader().readText()
+    if (p.waitFor() != 0 || out.length() == 0L) {
+        out.delete()
+        error("$what failed: ${output.take(300)}")
+    }
+    return out
 }
-
-fun attempts(dir: File, c: ClipOut) = readPosted(dir)[c.file]?.attempts ?: 0
-fun gaveUp(dir: File, c: ClipOut) = attempts(dir, c) >= MAX_ATTEMPTS

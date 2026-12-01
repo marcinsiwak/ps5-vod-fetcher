@@ -50,6 +50,9 @@ data class ClipConfig(
     // "blur" = whole 16:9 frame centred on a blurred fill (keeps HUD/context), "crop" = centre crop to 9:16
     // "auto" (default) = Claude picks per clip: "crop" for vertical, "blur" for keeping the horizontal frame
     val style: String = System.getenv("CLIP_STYLE")?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: "auto",
+    // Horizontal ("blur") clips: zoom into the 16:9 frame, cutting its sides. 1.0 = whole frame,
+    // 1.33 (default) = middle 75% of the width, ~3.16 = as tight as the vertical crop.
+    val zoom: Double = (System.getenv("CLIP_ZOOM")?.trim()?.toDoubleOrNull() ?: 1.33).coerceIn(1.0, 3.0),
     // seconds between sampled frames; lower = finer detection, more usage
     val frameInterval: Int = System.getenv("CLIP_FRAME_INTERVAL")?.toInt() ?: 4,
     // the Claude Code CLI binary
@@ -355,21 +358,49 @@ class Clipper(private val cfg: ClipConfig) {
         else -> if (c.framing == "vertical") "crop" else "blur"
     }
 
-    private fun render(video: File, out: File, c: ClipIdea): Boolean {
-        val vf = when (renderStyle(c)) {
+    /** Width the 16:9 frame is scaled to before the middle 1080 px are kept (even, for H.264). */
+    private fun zoomWidth() = (Math.round(1080 * cfg.zoom / 2) * 2).toInt()
+
+    /**
+     * `rezoom`: renders [dir]'s horizontal clips again from [video] with the current CLIP_ZOOM, keeping the same
+     * moments, captions and file names. Vertical, already posted and deleted clips are left alone.
+     * Returns how many were re-rendered.
+     */
+    fun rerender(dir: File, video: File): Int {
+        val posted = readPosted(dir)
+        var done = 0
+        for (c in readClips(dir)) {
+            val f = File(dir, c.file)
+            if (c.framing == "vertical" || !f.exists()) continue
+            if (posted[c.file]?.mediaId != null) { log("  ${c.file}: already posted, left as is"); continue }
+            val tmp = File(dir, "${f.nameWithoutExtension}.rezoom.tmp.mp4")
+            val idea = ClipIdea(c.startSec, c.endSec, c.category, c.score, c.title, c.caption, c.hashtags, c.reason, c.game)
+            if (render(video, tmp, idea, style = "blur")) {
+                java.nio.file.Files.move(tmp.toPath(), f.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                log("  ${c.file}: re-rendered (zoom ${cfg.zoom})")
+                done++
+            } else {
+                tmp.delete()
+            }
+        }
+        return done
+    }
+
+    private fun render(video: File, out: File, c: ClipIdea, style: String = renderStyle(c)): Boolean {
+        val vf = when (style) {
             "crop" -> "scale=-2:1920,crop=1080:1920,setsar=1"
             else -> "split[a][b];" +
                 "[a]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,boxblur=8:2,scale=1080:1920[bg];" +
-                "[b]scale=1080:-2[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1"
+                "[b]scale=${zoomWidth()}:-2,crop=1080:ih[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1"
         }
         val ok = run(
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
             "-ss", c.startSec.toString(), "-i", video.path, "-t", (c.endSec - c.startSec).toString(),
             "-filter_complex", vf,
-            // Instagram Reels limits: H.264 4:2:0, ≤25 Mbps video, AAC ≤48 kHz / 128 kbps, moov atom first
+            // Instagram Reels limits: H.264 4:2:0, ≤25 Mbps video, stereo AAC ≤48 kHz / 128 kbps, moov atom first
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-maxrate", "20M", "-bufsize", "40M",
             "-pix_fmt", "yuv420p", "-fpsmax", "60",
-            "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-movflags", "+faststart", out.path,
+            "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2", "-movflags", "+faststart", out.path,
         )
         if (!ok) log("Clipper: ffmpeg failed rendering ${out.name}")
         return ok
@@ -469,6 +500,7 @@ fun writeManualNote(video: File, reason: String, fix: String, folder: File = cli
         |""".trimMargin(),
     )
     log("⚠ NO SHORTS for ${video.name}: $reason Cut it manually — details in ${File(dir, MANUAL_NOTE).path}")
+    Telegram.notify("⚠ <b>No shorts</b> for <code>${Telegram.esc(video.name)}</code>\n${Telegram.esc(reason)}\nFix: ${Telegram.esc(fix)}")
 }
 
 private fun fmt(sec: Long) = if (sec >= 3600) "%d:%02d:%02d".format(sec / 3600, sec % 3600 / 60, sec % 60)
