@@ -27,6 +27,14 @@ YouTube saves VOD ──► this service polls liveBroadcasts.list(completed)
    - Choose the scope `https://www.googleapis.com/auth/youtube.readonly`, then **Authorize** and **Exchange** the code for tokens.
    - Copy the **refresh token**.
 
+**When the token expires** (log: `YouTube login expired or was revoked` / `invalid_grant`, and a Telegram message if that's set up): run
+```bash
+docker exec -it vod-fetcher /app/bin/ps5-vod-fetcher yt-login
+```
+Open the printed link and allow access. The browser then lands on a `127.0.0.1` page that **can't load, which is expected**. Copy the whole address from the address bar and paste it into the command (without `-it`: `yt-login '<pasted address>'`). The new token goes to `state/yt_token.json`, is used before `YT_REFRESH_TOKEN`, and the running service picks it up without a restart. `yt-check` tests the login.
+One-time setup for this: add `http://127.0.0.1:8723/callback` to your OAuth client's **Authorized redirect URIs** (or set `YT_REDIRECT_URI` to one you added).
+If it expires about every 7 days, your consent screen is still in **Testing**: switch it to **In production** (step 2).
+
 ## 3. Run locally (optional)
 Requirements: JDK 17+, `yt-dlp` with Deno, and `ffmpeg`.
 
@@ -227,6 +235,8 @@ docker exec -it vod-fetcher /app/bin/ps5-vod-fetcher <command>
 | `list` | Numbered list of your finished YouTube streams, newest first. Already downloaded ones are marked `[downloaded]`. |
 | `download <n\|id\|link>` | Downloads one VOD: a number from `list`, a video ID, or any YouTube link. Skips it if it's already downloaded. |
 | `download <n\|id\|link> --force` | Deletes the existing copy and downloads it again. |
+| `yt-login` | Logs in to YouTube again when the token expired or was revoked (run with `docker exec -it`). |
+| `yt-check` | Checks the YouTube login and says which token is in use. |
 
 **Clipping**
 

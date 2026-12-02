@@ -10,6 +10,8 @@ local.properties
 !*.env.example
 cookies.txt
 processed.txt
+*_token.json
+*_login.json
 vods/
 clips/
 state/
