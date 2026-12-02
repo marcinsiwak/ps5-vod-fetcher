@@ -104,7 +104,7 @@ private val CLIP_SCHEMA = """
 "category":{"type":"string","enum":["gameplay","stunt","funny","unexpected"]},
 "score":{"type":"integer","minimum":1,"maximum":10},
 "title":{"type":"string"},"caption":{"type":"string"},
-"hashtags":{"type":"array","maxItems":5,"items":{"type":"string"}},"reason":{"type":"string"},
+"hashtags":{"type":"array","maxItems":20,"items":{"type":"string"}},"reason":{"type":"string"},
 "game":{"type":"string"},"cutscene":{"type":"boolean"},
 "framing":{"type":"string","enum":["vertical","horizontal"]}}}}}}
 """.trimIndent().replace("\n", "")
@@ -151,17 +151,32 @@ Rules:
   (it will be dropped). Replays and photo modes count as cutscenes too.
 - Score honestly (1-10). Most footage is not clip-worthy; returning zero clips for a dull section is correct.
 - game: the game's name if you can tell from the HUD, title cards or visuals, else "".
-- Everything is in English. The caption + hashtags are posted as the Instagram Reel caption:
+- Everything is in English. The caption + hashtags are posted as the TikTok / Instagram Reel caption:
   - title: plain label of the moment, for file names and review notes only (not posted). Max 60 characters,
     e.g. "Muscle car launches off the cliff".
-  - caption: ONE line, max 80 characters: a reaction to the moment, like a viewer's comment: a joke, deadpan
-    remark or understatement that relates to the clip WITHOUT describing or retelling what happens.
-    Good: "Insurance is gonna love this one 🚗💨", "Zero hesitation.", "Physics took the day off".
-    Bad: "Red car jumps off a cliff in GTA V" (describes it), "Would you have braked?" (question),
-    "Follow for more!" (call to action). Don't name the game, at most one emoji, no hashtags.
-  - hashtags: 3-5 (Instagram allows at most 5), no '#', no spaces, all relevant to this clip:
-    1-2 for the game itself (e.g. gt7, granturismo7), 1-2 niche ones for the moment (e.g. simracing,
-    gamingfails, clutchplay), 1 broad one (e.g. ps5, gaming). No generic spam like fyp, viral, explore.
+  - caption: max 120 characters, no hashtags, at most two emoji (zero is fine). It must NOT just describe or
+    retell what happens ("Red car jumps off a cliff in GTA V" is bad) and must not be a call to action
+    ("Follow for more!"). Don't name the game. VARY THE STYLE: every caption in your answer must use a
+    different style from this list, and don't reuse the same sentence pattern or opening word twice:
+      - deadpan understatement: "Minor setback."
+      - fake news headline: "BREAKING: local driver discovers brakes are optional"
+      - POV: "POV: you said 'watch this' one second ago"
+      - inner monologue / quote of the player: "me: I'll take it easy this lap. also me:"
+      - roast of the player: "Bro drives like the controller is upside down"
+      - hype / commentator: "OH HE DID NOT JUST THREAD THAT GAP 🔥"
+      - relatable gamer moment: "When the game gives you one checkpoint in 40 minutes"
+      - fake tutorial / life advice: "Step 1: commit. Step 2: there is no step 2."
+      - personification (game, physics, NPC, car speaking): "The guardrail had other plans"
+      - challenge / question to viewers: "Rate this landing 1-10"
+      - mini story in two short sentences: "He had one job. He did a different job."
+      - single word or two words with an emoji: "Unbothered. 😌"
+  - hashtags: 12-18, no '#', no spaces, ordered by relevance. The FIRST 5 are the only ones Instagram gets
+    (its limit), so make them the best specific ones: 1-2 for the game (e.g. gt7, granturismo7), 2-3 for
+    the moment (e.g. simracing, gamingfails, clutchplay). After those add many more for TikTok reach: more
+    game / genre / franchise tags (e.g. racinggames, openworld, gtaonline), mood tags matching the clip
+    (e.g. funnymoments, epicfail, satisfying, rage, jumpscare), platform / community tags (e.g. ps5,
+    playstation, ps5share, gamer, gamingcommunity, gamingclips, gamingmoments, gametok) and at most two
+    broad discovery tags (e.g. fyp, foryou). Mix them up per clip: don't send the same tag list every time.
 - reason: one sentence on what happens in the clip.
 - framing: how the 16:9 gameplay should fill the vertical 9:16 Reel.
   - vertical: crop the centre third to a full-screen vertical video. Choose it when the action stays in the
@@ -222,7 +237,7 @@ class Clipper(private val cfg: ClipConfig) {
             val out = picked.mapIndexedNotNull { n, c ->
                 val name = "%02d_%s_%s.mp4".format(n + 1, c.category, slug(c.title))
                 if (render(video, File(outDir, name), c)) {
-                    ClipOut(name, c.startSec, c.endSec, c.category, c.score, c.title, c.caption, cleanHashtags(c.hashtags), c.reason, c.game,
+                    ClipOut(name, c.startSec, c.endSec, c.category, c.score, c.title, c.caption, cleanHashtags(c.hashtags, MAX_STORED_HASHTAGS), c.reason, c.game,
                         framing = if (renderStyle(c) == "crop") "vertical" else "horizontal")
                 } else null
             }
@@ -298,6 +313,8 @@ class Clipper(private val cfg: ClipConfig) {
                 val times = (0 until TILE * TILE).map { base + it * cfg.frameInterval }
                 append("- ${sheet.name} (sheet ${firstSheet + i + 1}), cells at: ${times.joinToString(", ") { "${it}s" }}\n")
             }
+            // Each section is its own Claude run: nudge each one toward different caption styles
+            append("\nFor captions, prefer these styles in this section (in this order): ${CAPTION_STYLES.shuffled().take(4).joinToString(", ")}.")
             append("\nList the clip-worthy moments in this section.")
         }
 
@@ -506,14 +523,24 @@ fun writeManualNote(video: File, reason: String, fix: String, folder: File = cli
 private fun fmt(sec: Long) = if (sec >= 3600) "%d:%02d:%02d".format(sec / 3600, sec % 3600 / 60, sec % 60)
 else "%d:%02d".format(sec / 60, sec % 60)
 
-/** Instagram allows at most 5 hashtags per post: strip '#'/spaces/punctuation, drop duplicates, keep 5. */
-fun cleanHashtags(tags: List<String>): List<String> = tags
+/** Strip '#'/spaces/punctuation, drop duplicates, keep at most [max] (Instagram allows 5 per post). */
+fun cleanHashtags(tags: List<String>, max: Int = MAX_HASHTAGS): List<String> = tags
     .map { it.replace(Regex("""[^\p{L}\p{N}_]"""), "") }
     .filter { it.isNotEmpty() }
     .distinctBy { it.lowercase() }
-    .take(MAX_HASHTAGS)
+    .take(max)
 
 const val MAX_HASHTAGS = 5
+/** All hashtags kept in clips.json (TikTok gets them all, Instagram the first [MAX_HASHTAGS]). */
+const val MAX_STORED_HASHTAGS = 20
+
+/** Caption styles from the system prompt; each Claude run gets a different few to lean on. */
+private val CAPTION_STYLES = listOf(
+    "deadpan understatement", "fake news headline", "POV", "inner monologue / quote of the player",
+    "roast of the player", "hype / commentator", "relatable gamer moment", "fake tutorial / life advice",
+    "personification", "challenge / question to viewers", "mini story in two short sentences",
+    "single word or two words with an emoji",
+)
 
 private fun slug(s: String) = s.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-').take(40).ifEmpty { "clip" }
 

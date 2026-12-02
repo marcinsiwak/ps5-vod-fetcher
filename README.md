@@ -27,6 +27,14 @@ YouTube saves VOD ──► this service polls liveBroadcasts.list(completed)
    - Choose the scope `https://www.googleapis.com/auth/youtube.readonly`, then **Authorize** and **Exchange** the code for tokens.
    - Copy the **refresh token**.
 
+**When the token expires** (log: `YouTube login expired or was revoked` / `invalid_grant`, and a Telegram message if that's set up): run
+```bash
+docker exec -it vod-fetcher /app/bin/ps5-vod-fetcher yt-login
+```
+Open the printed link and allow access. The browser then lands on a `127.0.0.1` page that **can't load, which is expected**. Copy the whole address from the address bar and paste it into the command (without `-it`: `yt-login '<pasted address>'`). The new token goes to `state/yt_token.json`, is used before `YT_REFRESH_TOKEN`, and the running service picks it up without a restart. `yt-check` tests the login.
+One-time setup for this: add `http://127.0.0.1:8723/callback` to your OAuth client's **Authorized redirect URIs** (or set `YT_REDIRECT_URI` to one you added).
+If it expires about every 7 days, your consent screen is still in **Testing**: switch it to **In production** (step 2).
+
 ## 3. Run locally (optional)
 Requirements: JDK 17+, `yt-dlp` with Deno, and `ffmpeg`.
 
@@ -166,7 +174,7 @@ New clips go into a **posting queue**, and **one Reel is published at each posti
 - **Spacing:** there are always at least 5 minutes between two Reels, including manual posts.
 - **See the plan:** `docker exec vod-fetcher /app/bin/ps5-vod-fetcher queue` lists every queued clip with its posting time and expiry.
 - **Skipping a clip:** delete its `.mp4`. To change the text, edit `caption` / `hashtags` in `clips.json` before its turn.
-- **Caption:** one short English reaction line that relates to the clip without describing it, then 3-5 hashtags (Instagram allows at most 5) with the game's name. `title` is only used for file names and `captions.md`.
+- **Caption:** one short English line that relates to the clip without describing it, in a different style per clip (deadpan, fake headline, POV, roast, hype, …), then 12-18 hashtags ordered by relevance. Instagram gets the first 5 (its limit), TikTok all of them. `title` is only used for file names and `captions.md`.
 - **Post right away:** `docker exec vod-fetcher /app/bin/ps5-vod-fetcher post /data/clips/<vod>` posts that folder's next clip (best first); add `--all` for all of them, 5 minutes apart. Manual posts don't use up a scheduled posting time. On the PC, `./post.ps1 "clips\<vod>"` posts all (asks first; `-Yes` skips the question).
 - **Review first instead:** set `AUTO_POST=false` in `vod.env`. Then a folder joins the queue only once it has an `APPROVED` file (`touch /mnt/ssd/clips/<vod>/APPROVED`). Its place is still by stream date, and expiry still counts from the stream date.
 - **Post from the queue now:** `docker exec vod-fetcher /app/bin/ps5-vod-fetcher queue post` posts the next queued clip right away; `queue post 3` the next three, `queue post all` everything (5 minutes apart).
@@ -191,7 +199,7 @@ While the app is in development mode, it can only post to accounts added to the 
 3. Run `./post.ps1 -Check`. The app finds the account through `me/assigned_instagram_accounts`; a user token whose Instagram is linked to a Page also works. System-user tokens don't expire, so `FB_APP_ID` and `FB_APP_SECRET` aren't needed.
 
 ## 8b. TikTok drafts (semi-automatic)
-TikTok has its **own queue**, with the same rules as Instagram: oldest VOD first, best clip first, expiry for clips under 7/10. At each time in `TIKTOK_TIMES` (default `12:00,17:00,21:00`) the next clip is sent **to your TikTok inbox as a draft**. You get a Telegram message with its caption. Open TikTok → Inbox, paste the caption, pick a sound and publish.
+TikTok has its **own queue**, with the same rules as Instagram: oldest VOD first, best clip first, expiry for clips under 7/10. At each time in `TIKTOK_TIMES` (default `12:00,17:00,21:00`) the next clip is sent **to your TikTok inbox as a draft**. You get a Telegram message containing only its caption (with all hashtags), ready to copy. Open TikTok → Inbox, paste the caption, pick a sound and publish.
 
 Why drafts and not automatic posting: TikTok's API only publishes *public* posts for apps that passed TikTok's audit, and it doesn't approve personal tools. Draft (inbox) upload works without the audit. In this mode TikTok's API takes no caption, so the caption is sent to Telegram for you to copy.
 
@@ -208,7 +216,7 @@ Why drafts and not automatic posting: TikTok's API only publishes *public* posts
 5. Check: `tiktok-check` prints your TikTok name and how many days the login is good for (about 180). Telegram reminds you 30 days before it ends; then run `tiktok-login` again.
 
 ## 8c. Telegram notifications
-A Telegram bot messages you when there's something to do: a TikTok draft with its caption (tap to copy), TikTok paused or resumed, the TikTok login expiring soon, a token problem on either platform, a clip that gave up after 3 attempts, `⚠ NO SHORTS`, and an Instagram Reel that only went up muted or re-encoded. Routine successes are not sent. If Telegram can't be reached, it only logs a line.
+A Telegram bot messages you when there's something to do: a TikTok draft's caption (the message is just the caption, so you can copy it whole), TikTok paused or resumed, the TikTok login expiring soon, a token problem on either platform, a clip that gave up after 3 attempts, `⚠ NO SHORTS`, and an Instagram Reel that only went up muted or re-encoded. Routine successes are not sent. If Telegram can't be reached, it only logs a line.
 
 1. In Telegram, message **@BotFather** → `/newbot` and copy the token into `TELEGRAM_BOT_TOKEN=`.
 2. Open your new bot and press **Start**.
@@ -227,6 +235,8 @@ docker exec -it vod-fetcher /app/bin/ps5-vod-fetcher <command>
 | `list` | Numbered list of your finished YouTube streams, newest first. Already downloaded ones are marked `[downloaded]`. |
 | `download <n\|id\|link>` | Downloads one VOD: a number from `list`, a video ID, or any YouTube link. Skips it if it's already downloaded. |
 | `download <n\|id\|link> --force` | Deletes the existing copy and downloads it again. |
+| `yt-login` | Logs in to YouTube again when the token expired or was revoked (run with `docker exec -it`). |
+| `yt-check` | Checks the YouTube login and says which token is in use. |
 
 **Clipping**
 

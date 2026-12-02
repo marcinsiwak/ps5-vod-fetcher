@@ -16,7 +16,6 @@ import java.time.ZonedDateTime
 data class Config(
     val clientId: String = env("YT_CLIENT_ID"),
     val clientSecret: String = env("YT_CLIENT_SECRET"),
-    val refreshToken: String = env("YT_REFRESH_TOKEN"),
     val downloadDir: File = File(System.getenv("DOWNLOAD_DIR") ?: "./vods"),
     val stateFile: File = File(System.getenv("STATE_FILE") ?: "./processed.txt"),
     val pollSeconds: Long = System.getenv("POLL_SECONDS")?.toLong() ?: 300,
@@ -41,7 +40,7 @@ fun env(name: String) = System.getenv(name) ?: error("Missing env var $name")
 // ---------- API models ----------
 private val json = Json { ignoreUnknownKeys = true }
 
-@Serializable data class TokenResponse(val access_token: String, val expires_in: Long)
+@Serializable data class TokenResponse(val access_token: String, val expires_in: Long, val refresh_token: String? = null)
 @Serializable data class BroadcastList(val items: List<Broadcast> = emptyList())
 @Serializable data class Broadcast(val id: String, val snippet: Snippet)
 @Serializable data class Snippet(val title: String, val actualEndTime: String? = null)
@@ -52,26 +51,60 @@ class YouTube(private val cfg: Config) {
     private var token: String? = null
     private var tokenExpiry: Instant = Instant.EPOCH
 
-    private fun accessToken(): String {
-        if (token != null && Instant.now().isBefore(tokenExpiry)) return token!!
-        val form = mapOf(
-            "client_id" to cfg.clientId,
-            "client_secret" to cfg.clientSecret,
-            "refresh_token" to cfg.refreshToken,
-            "grant_type" to "refresh_token",
-        ).entries.joinToString("&") { "${it.key}=${URLEncoder.encode(it.value, Charsets.UTF_8)}" }
+    /** Set once the login-expired Telegram message went out, so polling doesn't repeat it. Cleared when it works again. */
+    private var expiryNotified = false
 
-        val res = http.send(
-            HttpRequest.newBuilder(URI("https://oauth2.googleapis.com/token"))
-                .header("Content-Type", "application/x-www-form-urlencoded")
-                .POST(HttpRequest.BodyPublishers.ofString(form)).build(),
-            HttpResponse.BodyHandlers.ofString(),
-        )
-        check(res.statusCode() == 200) { "Token refresh failed: ${res.body()}" }
-        val t = json.decodeFromString<TokenResponse>(res.body())
-        token = t.access_token
-        tokenExpiry = Instant.now().plusSeconds(t.expires_in - 60)
-        return t.access_token
+    /** Where the working refresh token came from (yt_token.json or YT_REFRESH_TOKEN). */
+    var tokenSource: String? = null
+        private set
+
+    /**
+     * A fresh access token. Tries the `yt-login` token first, then YT_REFRESH_TOKEN; the token file is
+     * re-read each time, so `yt-login` takes effect without a restart. If Google refuses all of them
+     * (invalid_grant), throws [YouTubeLoginExpired] and tells you once on Telegram.
+     */
+    fun accessToken(): String {
+        if (token != null && Instant.now().isBefore(tokenExpiry)) return token!!
+        val candidates = YtAuth.candidates()
+        if (candidates.isEmpty()) throw YouTubeLoginExpired("No YouTube login: run yt-login (or set YT_REFRESH_TOKEN)")
+        var lastError = ""
+        for ((refresh, source) in candidates) {
+            val form = mapOf(
+                "client_id" to cfg.clientId,
+                "client_secret" to cfg.clientSecret,
+                "refresh_token" to refresh,
+                "grant_type" to "refresh_token",
+            ).entries.joinToString("&") { "${it.key}=${URLEncoder.encode(it.value, Charsets.UTF_8)}" }
+
+            val res = http.send(
+                HttpRequest.newBuilder(URI("https://oauth2.googleapis.com/token"))
+                    .header("Content-Type", "application/x-www-form-urlencoded")
+                    .POST(HttpRequest.BodyPublishers.ofString(form)).build(),
+                HttpResponse.BodyHandlers.ofString(),
+            )
+            if (res.statusCode() == 200) {
+                val t = json.decodeFromString<TokenResponse>(res.body())
+                // Google rarely rotates the refresh token, but if it does, keep the new one
+                t.refresh_token?.takeIf { it != refresh }?.let { YtAuth.save(it); log("YouTube: saved the new refresh token Google sent") }
+                if (expiryNotified) Telegram.notify("✅ <b>YouTube</b> login works again.")
+                expiryNotified = false
+                tokenSource = source
+                token = t.access_token
+                tokenExpiry = Instant.now().plusSeconds(t.expires_in - 60)
+                return t.access_token
+            }
+            // invalid_grant = this refresh token is dead: try the next one. Anything else (outage, bad client id) is not a login problem.
+            if (!res.body().contains("invalid_grant")) error("Token refresh failed (${res.statusCode()}): ${res.body()}")
+            lastError = "$source: ${res.body().replace(Regex("\\s+"), " ").take(200)}"
+        }
+        if (!expiryNotified) {
+            expiryNotified = true
+            Telegram.notify("🔑 <b>YouTube login expired or was revoked</b>, no new VODs will be downloaded.\n" +
+                "Fix: <code>docker exec -it vod-fetcher /app/bin/ps5-vod-fetcher yt-login</code>\n" +
+                "If this happens every ~7 days, set the Google OAuth consent screen to <b>In production</b>.")
+        }
+        throw YouTubeLoginExpired("YouTube login expired or was revoked ($lastError). Run yt-login to log in again " +
+            "(and set the OAuth consent screen to \"In production\" if this happens every 7 days)")
     }
 
     /** Your own broadcasts that have ended. broadcastType=all catches both event + persistent (PS5) streams. */
@@ -317,6 +350,30 @@ fun command(args: Array<String>) {
             else -> error(usage)
         }
     }
+    // Log in to YouTube again (when the refresh token expired / was revoked): ps5-vod-fetcher yt-login [pasted redirect URL]
+    if (args.firstOrNull() == "yt-login") {
+        val cfg = Config()
+        val pasted = args.getOrNull(1) ?: run {
+            println("1. Open this in a browser, pick your YouTube account and allow access:\n\n${YtAuth.loginUrl(cfg.clientId)}\n")
+            println("2. The browser then shows \"can't connect\" (that's expected). Copy the WHOLE address from its address bar.")
+            print("3. Paste it here and press Enter: ")
+            System.out.flush()
+            readlnOrNull()?.takeIf { it.isNotBlank() }
+                ?: return println("\nNo input (run without -it?). Finish with: yt-login '<pasted URL>'")
+        }
+        YtAuth.finishLogin(cfg.clientId, cfg.clientSecret, pasted)
+        val n = YouTube(cfg).completedBroadcasts().size
+        log("YouTube: logged in, token saved to ${YtAuth.tokenFile.path} ($n finished stream(s) visible). " +
+            "The running service picks it up on its next run.")
+        return
+    }
+    // Check the YouTube login: ps5-vod-fetcher yt-check
+    if (args.firstOrNull() == "yt-check") {
+        val yt = YouTube(Config())
+        val n = yt.completedBroadcasts().size
+        log("YouTube login OK (token from ${yt.tokenSource}), $n finished stream(s) visible")
+        return
+    }
     // Log in to TikTok (once; again after ~180 days): ps5-vod-fetcher tiktok-login [pasted redirect URL]
     if (args.firstOrNull() == "tiktok-login") {
         val tt = TikTok.fromEnv() ?: error("Set TIKTOK_CLIENT_KEY and TIKTOK_CLIENT_SECRET first (README → TikTok)")
@@ -378,7 +435,7 @@ fun command(args: Array<String>) {
         try { ig.testUpload(File(video), variant) } catch (e: Exception) { log("Instagram test: FAILED: ${e.message}") }
         return
     }
-    error("Unknown command '${args.first()}'. Use: list | rezoom [clips folder...] | download <n|id|link> [--force] | clip-vod <n|id|link> [--max N] [--force] | clip [--max N] <video...> | post <clips folder...> [--all] | queue [clear | post [N|all]] [--ig|--tiktok] | ig-check | ig-test <video> [--safe|--mute] | tiktok-login | tiktok-check | tiktok-test <video> [--safe] | tiktok post <clips folder...> [--all] | telegram-setup")
+    error("Unknown command '${args.first()}'. Use: list | rezoom [clips folder...] | download <n|id|link> [--force] | clip-vod <n|id|link> [--max N] [--force] | clip [--max N] <video...> | post <clips folder...> [--all] | queue [clear | post [N|all]] [--ig|--tiktok] | yt-login | yt-check | ig-check | ig-test <video> [--safe|--mute] | tiktok-login | tiktok-check | tiktok-test <video> [--safe] | tiktok post <clips folder...> [--all] | telegram-setup")
 }
 
 /** The configured poster for [p], or an error saying what to set. */
@@ -416,6 +473,12 @@ fun service() {
             if (Telegram.enabled) "" else " (Telegram NOT set up: you won't get the captions)"
     })
     log(if (Telegram.enabled) "Telegram notifications ON" else "Telegram notifications OFF (set TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID)")
+    try {
+        yt.accessToken()
+        log("YouTube login OK (token from ${yt.tokenSource})")
+    } catch (e: Exception) {
+        log("⚠ YouTube: ${e.message}")
+    }
 
     /** One posting schedule per platform; lastCheck = when we last looked for a due posting time. */
     class Schedule(val poster: Poster, val pc: PostConfig, var lastCheck: ZonedDateTime)

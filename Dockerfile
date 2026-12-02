@@ -35,6 +35,7 @@ ENV DOWNLOAD_DIR=/data/vods \
     CLIPS_DIR=/data/clips \
     IG_TOKEN_FILE=/data/ig_token.json \
     TIKTOK_TOKEN_FILE=/data/tiktok_token.json \
+    YT_TOKEN_FILE=/data/yt_token.json \
     STATE_FILE=/data/processed.txt \
     CLIPPED_FILE=/data/clipped.txt
 VOLUME /data
