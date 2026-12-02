@@ -202,9 +202,8 @@ class TikTok(private val clientKey: String, private val clientSecret: String, pr
             recordAttempt(dir, c, platform, mediaId = publishId, audio = audio)
             log("TikTok: draft ready: ${c.file}${audio?.let { " ($it)" } ?: ""} → finish it in the TikTok app")
             TikTokPause.resume()
-            Telegram.notify("🎵 <b>TikTok draft ready</b> (${c.score}/10)${audio?.let { ", $it" } ?: ""}\n" +
-                "<code>${Telegram.esc("${dir.name}/${c.file}")}</code>\n" +
-                "Open TikTok → Inbox to finish it. Caption (tap to copy):\n<pre>${Telegram.esc(caption(c))}</pre>")
+            // Only the caption, so the whole message can be copied straight into TikTok
+            Telegram.notify(Telegram.esc(caption(c, MAX_STORED_HASHTAGS)))
             return PostResult.POSTED
         } catch (e: TikTokAccountProblem) {
             log("TikTok: paused, ${e.message} (${c.file} stays first in line, no attempt used)")

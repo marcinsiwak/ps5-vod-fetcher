@@ -306,9 +306,13 @@ class Instagram(private val envToken: String, private val tokenFile: File) : Pos
     private fun enc(s: String) = URLEncoder.encode(s, Charsets.UTF_8)
 }
 
-/** Reel caption: one short reaction line, then max 5 hashtags (Instagram's limit). Edit them in clips.json. */
-fun caption(c: ClipOut) = listOf(c.caption, cleanHashtags(c.hashtags).joinToString(" ") { "#$it" })
-    .map { it.trim() }.filter { it.isNotEmpty() }.joinToString("\n\n").take(2200)
+/**
+ * Post caption: the short reaction line, then hashtags. Instagram gets the first 5 (its limit),
+ * TikTok ([maxTags] = [MAX_STORED_HASHTAGS]) all of them. Edit them in clips.json.
+ */
+fun caption(c: ClipOut, maxTags: Int = MAX_HASHTAGS) =
+    listOf(c.caption, cleanHashtags(c.hashtags, maxTags).joinToString(" ") { "#$it" })
+        .map { it.trim() }.filter { it.isNotEmpty() }.joinToString("\n\n").take(2200)
 
 // ---------- fallback versions (temp files, the caller deletes them); shared with TikTok ----------
 /** Safest upload settings for both platforms: 30 fps, lower bitrate, H.264 level 4.1, stereo AAC. */
