@@ -279,6 +279,34 @@ fun command(args: Array<String>) {
         log("Done: $total clip(s) re-rendered with CLIP_ZOOM=${ClipConfig().zoom}")
         return
     }
+    // New captions + hashtags (current caption rules) for clips not posted yet: ps5-vod-fetcher recaption [clips folder...]
+    // (no folder = every folder still in a posting queue). Moments, files and scores stay the same.
+    if (args.firstOrNull() == "recaption") {
+        val platforms = listOfNotNull(Platform.INSTAGRAM, Platform.TIKTOK.takeIf { TikTok.fromEnv() != null })
+        val dirs = args.drop(1).map { File(it) }.ifEmpty {
+            clipsDir().listFiles { f -> f.isDirectory && File(f, "clips.json").exists() && platforms.any { !File(f, it.doneFile).exists() } }
+                ?.sortedBy { it.name }.orEmpty()
+        }
+        if (dirs.isEmpty()) return println("No clip folders to recaption (the posting queues are empty).")
+        val clipper = Clipper(ClipConfig())
+        var total = 0
+        for (dir in dirs) {
+            if (!File(dir, "clips.json").exists()) { log("${dir.name}: no clips.json, skipped"); continue }
+            // clips still waiting for at least one platform (posted everywhere / deleted = left alone)
+            val todo = readClips(dir).filter { c -> platforms.any { p -> unposted(dir, p).any { it.file == c.file } } }
+            if (todo.isEmpty()) { log("${dir.name}: every clip is already posted, skipped"); continue }
+            log("${dir.name}: writing new captions for ${todo.size} clip(s)…")
+            try {
+                total += clipper.recaption(dir, todo)
+            } catch (e: ClipBlocked) {
+                return log("Can't recaption: ${e.message} Fix: ${e.fix}")
+            } catch (e: Exception) {
+                log("${dir.name}: recaption failed, captions left as they were: ${e.message}")
+            }
+        }
+        log("Done: $total clip(s) got new captions (see captions.md in each folder)")
+        return
+    }
     // Numbered list of your finished streams (newest first): ps5-vod-fetcher list
     if (args.firstOrNull() == "list") {
         val cfg = Config()
@@ -435,7 +463,7 @@ fun command(args: Array<String>) {
         try { ig.testUpload(File(video), variant) } catch (e: Exception) { log("Instagram test: FAILED: ${e.message}") }
         return
     }
-    error("Unknown command '${args.first()}'. Use: list | rezoom [clips folder...] | download <n|id|link> [--force] | clip-vod <n|id|link> [--max N] [--force] | clip [--max N] <video...> | post <clips folder...> [--all] | queue [clear | post [N|all]] [--ig|--tiktok] | yt-login | yt-check | ig-check | ig-test <video> [--safe|--mute] | tiktok-login | tiktok-check | tiktok-test <video> [--safe] | tiktok post <clips folder...> [--all] | telegram-setup")
+    error("Unknown command '${args.first()}'. Use: list | rezoom [clips folder...] | recaption [clips folder...] | download <n|id|link> [--force] | clip-vod <n|id|link> [--max N] [--force] | clip [--max N] <video...> | post <clips folder...> [--all] | queue [clear | post [N|all]] [--ig|--tiktok] | yt-login | yt-check | ig-check | ig-test <video> [--safe|--mute] | tiktok-login | tiktok-check | tiktok-test <video> [--safe] | tiktok post <clips folder...> [--all] | telegram-setup")
 }
 
 /** The configured poster for [p], or an error saying what to set. */

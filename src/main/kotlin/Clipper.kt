@@ -123,6 +123,53 @@ private const val SHEETS_PER_REQUEST = 20  // 20 sheets x 9 frames x 4s = 12 min
 private const val MIN_LEN = 10L
 private const val MAX_LEN = 90L
 
+/** Caption + hashtag rules, shared by clipping ([SYSTEM_PROMPT]) and `recaption` ([RECAPTION_PROMPT]). */
+private val CAPTION_RULES = """
+  - caption: max 120 characters, no hashtags, at most two emoji (zero is fine). It must NOT just describe or
+    retell what happens ("Red car jumps off a cliff in GTA V" is bad) and must not be a call to action
+    ("Follow for more!"). Don't name the game. VARY THE STYLE: every caption in your answer must use a
+    different style from this list, and don't reuse the same sentence pattern or opening word twice:
+      - deadpan understatement: "Minor setback."
+      - fake news headline: "BREAKING: local driver discovers brakes are optional"
+      - POV: "POV: you said 'watch this' one second ago"
+      - inner monologue / quote of the player: "me: I'll take it easy this lap. also me:"
+      - roast of the player: "Bro drives like the controller is upside down"
+      - hype / commentator: "OH HE DID NOT JUST THREAD THAT GAP 🔥"
+      - relatable gamer moment: "When the game gives you one checkpoint in 40 minutes"
+      - fake tutorial / life advice: "Step 1: commit. Step 2: there is no step 2."
+      - personification (game, physics, NPC, car speaking): "The guardrail had other plans"
+      - challenge / question to viewers: "Rate this landing 1-10"
+      - mini story in two short sentences: "He had one job. He did a different job."
+      - single word or two words with an emoji: "Unbothered. 😌"
+  - hashtags: 12-18, no '#', no spaces, ordered by relevance. The FIRST 5 are the only ones Instagram gets
+    (its limit), so make them the best specific ones: 1-2 for the game (e.g. gt7, granturismo7), 2-3 for
+    the moment (e.g. simracing, gamingfails, clutchplay). After those add many more for TikTok reach: more
+    game / genre / franchise tags (e.g. racinggames, openworld, gtaonline), mood tags matching the clip
+    (e.g. funnymoments, epicfail, satisfying, rage, jumpscare), platform / community tags (e.g. ps5,
+    playstation, ps5share, gamer, gamingcommunity, gamingclips, gamingmoments, gametok) and at most two
+    broad discovery tags (e.g. fyp, foryou). Mix them up per clip: don't send the same tag list every time.
+""".trim('\n')
+
+/** `recaption`: new caption + hashtags for clips that already exist, from what clips.json says about them. */
+private val RECAPTION_PROMPT = """
+You write the post text for short gameplay clips (TikTok / Instagram Reels) cut from a PlayStation 5 stream.
+You can't see the clips: for each one you get its file name, game, category, a plain label, one sentence on
+what happens, and its old caption. Write a NEW caption and new hashtags for every clip listed, keeping each
+file name exactly as given. The new caption must be clearly different from the old one (another style, other
+words). Everything is in English.
+$CAPTION_RULES
+""".trimIndent()
+
+private val RECAPTION_SCHEMA = """
+{"type":"object","additionalProperties":false,"required":["captions"],"properties":{"captions":{"type":"array","items":{
+"type":"object","additionalProperties":false,"required":["file","caption","hashtags"],
+"properties":{"file":{"type":"string"},"caption":{"type":"string"},
+"hashtags":{"type":"array","maxItems":20,"items":{"type":"string"}}}}}}}
+""".trimIndent().replace("\n", "")
+
+@Serializable private data class NewCaption(val file: String, val caption: String, val hashtags: List<String>)
+@Serializable private data class NewCaptions(val captions: List<NewCaption>)
+
 private val SYSTEM_PROMPT = """
 You are a short-form video editor cutting a PlayStation 5 gameplay stream (a YouTube VOD) into
 TikTok / Instagram Reels / YouTube Shorts clips.
@@ -154,29 +201,7 @@ Rules:
 - Everything is in English. The caption + hashtags are posted as the TikTok / Instagram Reel caption:
   - title: plain label of the moment, for file names and review notes only (not posted). Max 60 characters,
     e.g. "Muscle car launches off the cliff".
-  - caption: max 120 characters, no hashtags, at most two emoji (zero is fine). It must NOT just describe or
-    retell what happens ("Red car jumps off a cliff in GTA V" is bad) and must not be a call to action
-    ("Follow for more!"). Don't name the game. VARY THE STYLE: every caption in your answer must use a
-    different style from this list, and don't reuse the same sentence pattern or opening word twice:
-      - deadpan understatement: "Minor setback."
-      - fake news headline: "BREAKING: local driver discovers brakes are optional"
-      - POV: "POV: you said 'watch this' one second ago"
-      - inner monologue / quote of the player: "me: I'll take it easy this lap. also me:"
-      - roast of the player: "Bro drives like the controller is upside down"
-      - hype / commentator: "OH HE DID NOT JUST THREAD THAT GAP 🔥"
-      - relatable gamer moment: "When the game gives you one checkpoint in 40 minutes"
-      - fake tutorial / life advice: "Step 1: commit. Step 2: there is no step 2."
-      - personification (game, physics, NPC, car speaking): "The guardrail had other plans"
-      - challenge / question to viewers: "Rate this landing 1-10"
-      - mini story in two short sentences: "He had one job. He did a different job."
-      - single word or two words with an emoji: "Unbothered. 😌"
-  - hashtags: 12-18, no '#', no spaces, ordered by relevance. The FIRST 5 are the only ones Instagram gets
-    (its limit), so make them the best specific ones: 1-2 for the game (e.g. gt7, granturismo7), 2-3 for
-    the moment (e.g. simracing, gamingfails, clutchplay). After those add many more for TikTok reach: more
-    game / genre / franchise tags (e.g. racinggames, openworld, gtaonline), mood tags matching the clip
-    (e.g. funnymoments, epicfail, satisfying, rage, jumpscare), platform / community tags (e.g. ps5,
-    playstation, ps5share, gamer, gamingcommunity, gamingclips, gamingmoments, gametok) and at most two
-    broad discovery tags (e.g. fyp, foryou). Mix them up per clip: don't send the same tag list every time.
+$CAPTION_RULES
 - reason: one sentence on what happens in the clip.
 - framing: how the 16:9 gameplay should fill the vertical 9:16 Reel.
   - vertical: crop the centre third to a full-screen vertical video. Choose it when the action stays in the
@@ -243,10 +268,7 @@ class Clipper(private val cfg: ClipConfig) {
             }
             File(outDir, "clips.json").writeText(prettyJson.encodeToString(out))
             ClippedLog.add(video)
-            File(outDir, "captions.md").writeText(out.joinToString("\n\n") {
-                "## ${it.file}\n**${it.title}** (${it.category}, ${it.score}/10, ${fmt(it.startSec)}–${fmt(it.endSec)}, ${it.framing})\n\n" +
-                    "${it.caption}\n\n${it.hashtags.joinToString(" ") { h -> "#$h" }}"
-            } + "\n")
+            writeCaptionsMd(outDir, out)
             writeWorthChecking(File(outDir, WORTH_CHECKING), video, extra)
             log("Clipper: saved ${out.size} clips to ${outDir.path}" +
                 if (extra.isNotEmpty()) " (+${extra.size} more moments listed in $WORTH_CHECKING)" else "")
@@ -403,6 +425,45 @@ class Clipper(private val cfg: ClipConfig) {
         return done
     }
 
+    /**
+     * `recaption`: asks Claude for a new caption + hashtags for [clips] of [dir] (same moments, files and
+     * scores), from the label / description stored in clips.json, then saves clips.json and captions.md.
+     * Returns how many clips got new text.
+     */
+    fun recaption(dir: File, clips: List<ClipOut>): Int {
+        if (clips.isEmpty()) return 0
+        val prompt = buildString {
+            append("Clips:\n")
+            clips.forEach {
+                append("- file: ${it.file}\n  game: ${it.game.ifEmpty { "unknown" }}\n  category: ${it.category}\n")
+                append("  label: ${it.title}\n  what happens: ${it.reason}\n  old caption: ${it.caption}\n")
+            }
+            append("\nPrefer these caption styles (in this order): ${CAPTION_STYLES.shuffled().take(4).joinToString(", ")}.")
+            append("\nWrite the new caption and hashtags for every clip above.")
+        }
+        val promptFile = File(dir, ".recaption-prompt.txt").apply { writeText(RECAPTION_PROMPT) }
+        val res = try {
+            callClaude("recaption ${dir.name}", dir, prompt,
+                "--tools", "", "--json-schema", RECAPTION_SCHEMA, "--system-prompt-file", promptFile.path)
+        } finally {
+            promptFile.delete()
+        }
+        val structured = res["structured_output"] as? JsonObject
+            ?: error("Claude gave no structured answer (${res["result"]?.jsonPrimitive?.contentOrNull?.take(200)})")
+        val wanted = clips.map { it.file }.toSet()
+        val fresh = json.decodeFromJsonElement<NewCaptions>(structured).captions
+            .filter { it.file in wanted && it.caption.isNotBlank() }.associateBy { it.file }
+
+        val all = readClips(dir).map { c ->
+            val n = fresh[c.file] ?: return@map c
+            log("  ${c.file}: ${n.caption.trim()}")
+            c.copy(caption = n.caption.trim(), hashtags = cleanHashtags(n.hashtags, MAX_STORED_HASHTAGS))
+        }
+        File(dir, "clips.json").writeText(prettyJson.encodeToString(all))
+        writeCaptionsMd(dir, all)
+        return fresh.size
+    }
+
     private fun render(video: File, out: File, c: ClipIdea, style: String = renderStyle(c)): Boolean {
         val vf = when (style) {
             "crop" -> "scale=-2:1920,crop=1080:1920,setsar=1"
@@ -519,6 +580,12 @@ fun writeManualNote(video: File, reason: String, fix: String, folder: File = cli
     log("⚠ NO SHORTS for ${video.name}: $reason Cut it manually — details in ${File(dir, MANUAL_NOTE).path}")
     Telegram.notify("⚠ <b>No shorts</b> for <code>${Telegram.esc(video.name)}</code>\n${Telegram.esc(reason)}\nFix: ${Telegram.esc(fix)}")
 }
+
+/** captions.md: every clip's caption + hashtags, for reading / copying by hand. */
+private fun writeCaptionsMd(dir: File, clips: List<ClipOut>) = File(dir, "captions.md").writeText(clips.joinToString("\n\n") {
+    "## ${it.file}\n**${it.title}** (${it.category}, ${it.score}/10, ${fmt(it.startSec)}–${fmt(it.endSec)}, ${it.framing})\n\n" +
+        "${it.caption}\n\n${it.hashtags.joinToString(" ") { h -> "#$h" }}"
+} + "\n")
 
 private fun fmt(sec: Long) = if (sec >= 3600) "%d:%02d:%02d".format(sec / 3600, sec % 3600 / 60, sec % 60)
 else "%d:%02d".format(sec / 60, sec % 60)
