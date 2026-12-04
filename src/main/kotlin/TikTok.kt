@@ -304,9 +304,13 @@ class TikTok(private val clientKey: String, private val clientSecret: String, pr
         ByteArray(len.toInt()).also { raf.seek(from); raf.readFully(it) }
     }
 
-    /** Waits until TikTok has put the draft in your inbox. */
+    /**
+     * Waits until TikTok has put the draft in your inbox. TikTok often leaves inbox uploads at PROCESSING_UPLOAD
+     * even after the draft has arrived, so once the file is uploaded only FAILED counts as a failure: if no final
+     * status comes within a few minutes the draft is assumed delivered (retrying would just send duplicates).
+     */
     private fun waitInbox(publishId: String) {
-        val deadline = Instant.now().plus(Duration.ofMinutes(15))
+        val deadline = Instant.now().plus(Duration.ofMinutes(5))
         while (true) {
             val s = postJson("$TT_API/post/publish/status/fetch/", token(), buildJsonObject { put("publish_id", publishId) })
             when (val status = s["status"]?.jsonPrimitive?.content) {
@@ -319,7 +323,10 @@ class TikTok(private val clientKey: String, private val clientSecret: String, pr
                         else -> error("TikTok processing failed: $reason")
                     }
                 }
-                else -> check(Instant.now().isBefore(deadline)) { "TikTok processing timed out (last status: $status)" }
+                else -> if (!Instant.now().isBefore(deadline)) {
+                    log("TikTok: still $status after 5 min; the upload went through, assuming the draft is in your inbox")
+                    return
+                }
             }
             Thread.sleep(10_000)
         }

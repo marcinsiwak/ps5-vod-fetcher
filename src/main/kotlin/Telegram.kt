@@ -23,15 +23,21 @@ object Telegram {
 
     val enabled get() = token != null && chatId != null
 
-    /** Sends [html] (Telegram HTML: <b>, <code>, <pre>; escape text with [esc]). Never throws. */
+    /** Sends [html] (Telegram HTML: <b>, <code>, <pre>; escape text with [esc]). Retries network hiccups. Never throws. */
     fun notify(html: String) {
         if (!enabled) return
-        try {
-            send(chatId!!, html)
-        } catch (e: Exception) {
-            log("Telegram: couldn't send a message: ${e.message}")
+        for (attempt in 1..NOTIFY_TRIES) {
+            try {
+                send(chatId!!, html)
+                return
+            } catch (e: Exception) {
+                if (attempt == NOTIFY_TRIES) log("Telegram: couldn't send a message after $NOTIFY_TRIES tries: ${e.message}")
+                else Thread.sleep(attempt * 5_000L)
+            }
         }
     }
+
+    private const val NOTIFY_TRIES = 4
 
     private fun send(chat: String, html: String) {
         call("sendMessage", mapOf("chat_id" to chat, "text" to html.take(4096), "parse_mode" to "HTML",
