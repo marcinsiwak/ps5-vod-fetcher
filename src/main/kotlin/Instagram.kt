@@ -248,6 +248,9 @@ class Instagram(private val envToken: String, private val tokenFile: File) : Pos
             }
             if (up.first == 200) break
             val msg = "upload failed (${up.first}): ${up.second}"
+            // Instagram marks some refusals "retriable":false: the same file would fail again, so go straight
+            // to the next version (re-encoded / muted) instead of waiting and re-uploading it
+            if (up.first in 400..499 && notRetriable(up.second)) throw Rejected(msg)
             if (attempt == tries) {
                 // 4xx = Instagram refused this file (try another version); else network/server trouble (try later)
                 if (up.first in 400..499) throw Rejected(msg) else error(msg)
@@ -257,6 +260,11 @@ class Instagram(private val envToken: String, private val tokenFile: File) : Pos
         }
         return containerId
     }
+
+    /** True if the upload error body says {"debug_info":{"retriable":false,…}}. */
+    private fun notRetriable(body: String) = runCatching {
+        Json.parseToJsonElement(body).jsonObject["debug_info"]?.jsonObject?.get("retriable")?.jsonPrimitive?.content == "false"
+    }.getOrDefault(false)
 
     /**
      * Posts one clip and records the result in posted.json (a failure counts as an attempt).
