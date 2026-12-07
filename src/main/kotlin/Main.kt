@@ -279,7 +279,7 @@ fun command(args: Array<String>) {
         log("Done: $total clip(s) re-rendered with CLIP_ZOOM=${ClipConfig().zoom}")
         return
     }
-    // New captions + hashtags (current caption rules) for clips not posted yet: ps5-vod-fetcher recaption [clips folder...]
+    // New captions + keywords (current caption rules) for clips not posted yet: ps5-vod-fetcher recaption [clips folder...]
     // (no folder = every folder still in a posting queue). Moments, files and scores stay the same.
     if (args.firstOrNull() == "recaption") {
         val platforms = listOfNotNull(Platform.INSTAGRAM, Platform.TIKTOK.takeIf { TikTok.fromEnv() != null })

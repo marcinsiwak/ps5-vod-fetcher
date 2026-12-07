@@ -203,7 +203,7 @@ class TikTok(private val clientKey: String, private val clientSecret: String, pr
             log("TikTok: draft ready: ${c.file}${audio?.let { " ($it)" } ?: ""} → finish it in the TikTok app")
             TikTokPause.resume()
             // Only the caption, so the whole message can be copied straight into TikTok
-            Telegram.notify(Telegram.esc(caption(c, MAX_STORED_HASHTAGS)))
+            Telegram.notify(Telegram.esc(caption(c)))
             return PostResult.POSTED
         } catch (e: TikTokAccountProblem) {
             log("TikTok: paused, ${e.message} (${c.file} stays first in line, no attempt used)")

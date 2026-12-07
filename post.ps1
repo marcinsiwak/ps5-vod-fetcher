@@ -1,5 +1,5 @@
 # Post reviewed clips to Instagram as Reels.
-# Review first: delete the .mp4s you don't want and edit title/caption/hashtags in clips.json if you like. Then:
+# Review first: delete the .mp4s you don't want and edit title/caption/keywords in clips.json if you like. Then:
 #   ./post.ps1 "clips\my gameplay"
 #   ./post.ps1 "clips\my gameplay" -Yes      # skip the confirmation
 #   ./post.ps1 -Check                        # just verify the Instagram token
@@ -33,7 +33,8 @@ Write-Host "`nWill post $(@($todo).Count) Reel(s) from '$($dir.Name)':`n"
 foreach ($c in $todo) {
     Write-Host "  $($c.file)  [$($c.category), $($c.score)/10]" -ForegroundColor Cyan
     Write-Host "    $($c.caption)"
-    Write-Host "    $(($c.hashtags | ForEach-Object { '#' + $_ }) -join ' ')`n"
+    $kw = if ($c.keywords) { $c.keywords } else { $c.hashtags }
+    Write-Host "    $($kw -join ', ')`n"
 }
 if (-not $Yes) {
     $a = Read-Host "These go PUBLIC on Instagram. Post them? (y/N)"

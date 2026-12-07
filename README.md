@@ -102,14 +102,14 @@ Using the **Claude Code CLI on your Claude subscription** (no API key), every do
 How it works (`src/main/kotlin/Clipper.kt`):
 1. **Audio scan:** ffmpeg measures loudness every second, and spikes (explosions, crashes, shouting) are passed to Claude as hints.
 2. **Contact sheets:** one keyframe every `CLIP_FRAME_INTERVAL` seconds (default 4), tiled 3×3, so each image covers 36 s of footage. Only keyframes are decoded, so this is fast on a Pi.
-3. **Claude**, run as `claude -p` (`CLIP_MODEL=haiku` by default, or `sonnet`/`opus` for sharper picks), reads about 12 minutes of sheets per run with its Read tool and returns clip candidates as structured JSON: start/end, category, score from 1 to 10, game, title, caption and hashtags. Cutscenes, cinematics, replays and photo mode are never clipped (Claude flags clips that include one and they are dropped).
+3. **Claude**, run as `claude -p` (`CLIP_MODEL=haiku` by default, or `sonnet`/`opus` for sharper picks), reads about 12 minutes of sheets per run with its Read tool and returns clip candidates as structured JSON: start/end, category, score from 1 to 10, game, title, caption and search keywords. Cutscenes, cinematics, replays and photo mode are never clipped (Claude flags clips that include one and they are dropped).
 4. The best non-overlapping clips scoring 5 or more (up to `MAX_CLIPS`) are rendered with ffmpeg. With `CLIP_STYLE=auto` (default) Claude decides per clip: **vertical** (center crop to full-screen 9:16) when the action stays in the middle, or **horizontal** (the 16:9 frame on a blurred background, zoomed in a bit by `CLIP_ZOOM`, default 1.33 = the middle 75% of the width) when it spreads across the screen or the HUD matters. `CLIP_STYLE=crop` or `blur` forces one style for every clip. The choice is saved as `framing` in `clips.json`.
 
 Output goes to `CLIPS_DIR/<vod name>/` (on the Pi: `/mnt/ssd/clips`, which you can change with `CLIPS_DIR=` in `.env`):
 ```
 01_stunt_insane-barrel-roll-landing.mp4
 02_funny-ragdoll-off-the-cliff.mp4
-clips.json      # timestamps, scores, captions, hashtags
+clips.json      # timestamps, scores, captions, keywords
 captions.md     # ready to copy-paste when posting
 worth_checking.md  # more moments rated worth a short that didn't fit in MAX_CLIPS: time ranges to check/cut yourself
 ```
@@ -173,9 +173,9 @@ New clips go into a **posting queue**, and **one Reel is published at each posti
 - **Instagram refuses the clip** (`ProcessingFailedError`, usually game music it won't take): the same posting time tries a re-encoded copy, then posts it **muted**. The log and `POSTED.txt` say which version went up. The API can't add music from Instagram's library; for that, post the clip by hand from the app.
 - **Spacing:** there are always at least 5 minutes between two Reels, including manual posts.
 - **See the plan:** `docker exec vod-fetcher /app/bin/ps5-vod-fetcher queue` lists every queued clip with its posting time and expiry.
-- **Skipping a clip:** delete its `.mp4`. To change the text, edit `caption` / `hashtags` in `clips.json` before its turn.
-- **Caption:** one short English line that relates to the clip without describing it, in a different style per clip (deadpan, fake headline, POV, roast, hype, …), then 12-18 hashtags ordered by relevance. Instagram gets the first 5 (its limit), TikTok all of them. `title` is only used for file names and `captions.md`.
-- **New captions:** `docker exec vod-fetcher /app/bin/ps5-vod-fetcher recaption` has Claude write fresh captions + hashtags for every clip still waiting in a queue (Instagram or TikTok), e.g. after the caption rules changed; `recaption /data/clips/<vod>` does just that folder. Posted clips keep their text; the new text lands in `clips.json` and `captions.md`.
+- **Skipping a clip:** delete its `.mp4`. To change the text, edit `caption` / `keywords` in `clips.json` before its turn.
+- **Caption:** a short English hook line (max 100 characters, punchline first, made to stop the scroll and get comments) that relates to the clip without describing it, in a different style per clip (deadpan, fake headline, POV, roast, hype, …). Then, instead of hashtags, 10-15 search keywords separated by commas (`gran turismo 7, gt7, gt7 crash, epic fail, sim racing, ps5, …`): TikTok and Instagram rank short videos by search, so plain searchable phrases reach further than `#` tags. Both platforms get the same text. `title` is only used for file names and `captions.md`. Older `clips.json` files with `hashtags` still load (they are read as keywords).
+- **New captions:** `docker exec vod-fetcher /app/bin/ps5-vod-fetcher recaption` has Claude write fresh captions + keywords for every clip still waiting in a queue (Instagram or TikTok), e.g. after the caption rules changed; `recaption /data/clips/<vod>` does just that folder. Posted clips keep their text; the new text lands in `clips.json` and `captions.md`.
 - **Post right away:** `docker exec vod-fetcher /app/bin/ps5-vod-fetcher post /data/clips/<vod>` posts that folder's next clip (best first); add `--all` for all of them, 5 minutes apart. Manual posts don't use up a scheduled posting time. On the PC, `./post.ps1 "clips\<vod>"` posts all (asks first; `-Yes` skips the question).
 - **Review first instead:** set `AUTO_POST=false` in `vod.env`. Then a folder joins the queue only once it has an `APPROVED` file (`touch /mnt/ssd/clips/<vod>/APPROVED`). Its place is still by stream date, and expiry still counts from the stream date.
 - **Post from the queue now:** `docker exec vod-fetcher /app/bin/ps5-vod-fetcher queue post` posts the next queued clip right away; `queue post 3` the next three, `queue post all` everything (5 minutes apart).
@@ -200,7 +200,7 @@ While the app is in development mode, it can only post to accounts added to the 
 3. Run `./post.ps1 -Check`. The app finds the account through `me/assigned_instagram_accounts`; a user token whose Instagram is linked to a Page also works. System-user tokens don't expire, so `FB_APP_ID` and `FB_APP_SECRET` aren't needed.
 
 ## 8b. TikTok drafts (semi-automatic)
-TikTok has its **own queue**, with the same rules as Instagram: oldest VOD first, best clip first, expiry for clips under 7/10. At each time in `TIKTOK_TIMES` (default `12:00,17:00,21:00`) the next clip is sent **to your TikTok inbox as a draft**. You get a Telegram message containing only its caption (with all hashtags), ready to copy. Open TikTok → Inbox, paste the caption, pick a sound and publish.
+TikTok has its **own queue**, with the same rules as Instagram: oldest VOD first, best clip first, expiry for clips under 7/10. At each time in `TIKTOK_TIMES` (default `12:00,17:00,21:00`) the next clip is sent **to your TikTok inbox as a draft**. You get a Telegram message containing only its description (caption + keywords), ready to copy. Open TikTok → Inbox, paste the caption, pick a sound and publish.
 
 Why drafts and not automatic posting: TikTok's API only publishes *public* posts for apps that passed TikTok's audit, and it doesn't approve personal tools. Draft (inbox) upload works without the audit. In this mode TikTok's API takes no caption, so the caption is sent to Telegram for you to copy.
 
@@ -247,7 +247,7 @@ docker exec -it vod-fetcher /app/bin/ps5-vod-fetcher <command>
 | `clip-vod <n\|id\|link> --max N` | Same, but makes at most N clips (default `MAX_CLIPS`, 8). |
 | `clip-vod <n\|id\|link> --force` | Downloads the VOD again first, even if it's already there. |
 | `rezoom [clips folder…]` | Renders horizontal clips again with the current `CLIP_ZOOM`: same moments, captions and file names, no Claude call. With no folder, it does every folder still in the posting queue. Vertical, already posted and deleted clips are left alone. Needs the VOD still in `/data/vods` (kept `VOD_RETENTION_DAYS`). |
-| `recaption [clips folder…]` | Asks Claude for new captions + hashtags (with the current caption rules) for clips not posted yet, from the label and description in `clips.json`: same moments, files and scores, no video work. With no folder, it does every folder still in a posting queue. Updates `clips.json` and `captions.md`. |
+| `recaption [clips folder…]` | Asks Claude for new captions + keywords (with the current caption rules) for clips not posted yet, from the label and description in `clips.json`: same moments, files and scores, no video work. With no folder, it does every folder still in a posting queue. Updates `clips.json` and `captions.md`. |
 | `clip <file.mp4> [more.mp4…]` | Clips video files already on disk, e.g. `/data/vods/<name>.mp4`. `--max N` works here too. If a VOD was clipped before, the new clips go to `name_2`, `name_3` and so on, so earlier clips are kept. |
 
 **Posting queue**

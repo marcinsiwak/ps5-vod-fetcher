@@ -1,6 +1,8 @@
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNames
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
@@ -83,7 +85,7 @@ data class ClipConfig(
     val score: Long,
     val title: String,
     val caption: String,
-    val hashtags: List<String>,
+    val keywords: List<String>,
     val reason: String,
     /** Game shown in the clip, e.g. "Gran Turismo 7" ("" if unsure) */
     val game: String = "",
@@ -98,21 +100,25 @@ data class ClipConfig(
 private val CLIP_SCHEMA = """
 {"type":"object","additionalProperties":false,"required":["clips"],"properties":{"clips":{"type":"array","items":{
 "type":"object","additionalProperties":false,
-"required":["startSec","endSec","category","score","title","caption","hashtags","reason","game","cutscene","framing"],
+"required":["startSec","endSec","category","score","title","caption","keywords","reason","game","cutscene","framing"],
 "properties":{
 "startSec":{"type":"integer"},"endSec":{"type":"integer"},
 "category":{"type":"string","enum":["gameplay","stunt","funny","unexpected"]},
 "score":{"type":"integer","minimum":1,"maximum":10},
 "title":{"type":"string"},"caption":{"type":"string"},
-"hashtags":{"type":"array","maxItems":20,"items":{"type":"string"}},"reason":{"type":"string"},
+"keywords":{"type":"array","maxItems":20,"items":{"type":"string"}},"reason":{"type":"string"},
 "game":{"type":"string"},"cutscene":{"type":"boolean"},
 "framing":{"type":"string","enum":["vertical","horizontal"]}}}}}}
 """.trimIndent().replace("\n", "")
 
 // What we write next to the rendered clips
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable data class ClipOut(
     val file: String, val startSec: Long, val endSec: Long, val category: String,
-    val score: Long, val title: String, val caption: String, val hashtags: List<String>, val reason: String,
+    val score: Long, val title: String, val caption: String,
+    /** Search keywords, posted comma-separated after the caption (older clips.json files call them "hashtags") */
+    @JsonNames("hashtags") val keywords: List<String> = emptyList(),
+    val reason: String,
     val game: String = "",
     /** vertical (centre crop) or horizontal (whole frame on blurred background), as rendered */
     val framing: String = "",
@@ -123,12 +129,21 @@ private const val SHEETS_PER_REQUEST = 20  // 20 sheets x 9 frames x 4s = 12 min
 private const val MIN_LEN = 10L
 private const val MAX_LEN = 90L
 
-/** Caption + hashtag rules, shared by clipping ([SYSTEM_PROMPT]) and `recaption` ([RECAPTION_PROMPT]). */
+/** Caption + keyword rules, shared by clipping ([SYSTEM_PROMPT]) and `recaption` ([RECAPTION_PROMPT]). */
 private val CAPTION_RULES = """
-  - caption: max 120 characters, no hashtags, at most two emoji (zero is fine). It must NOT just describe or
-    retell what happens ("Red car jumps off a cliff in GTA V" is bad) and must not be a call to action
-    ("Follow for more!"). Don't name the game. VARY THE STYLE: every caption in your answer must use a
-    different style from this list, and don't reuse the same sentence pattern or opening word twice:
+  The post description is the caption line, a blank line, then the keywords joined with ", ". No hashtags
+  anywhere: TikTok and Instagram now rank short videos by search, reading the description like a search
+  engine, so plain searchable words beat '#' tags. Write for the two things that make a clip go viral:
+  people stop scrolling and comment (caption), and the clip shows up in search and on the right For You
+  feeds (keywords).
+  - caption: the hook. Max 100 characters (aim for under 70), no '#', at most two emoji (zero is fine).
+    The first 3-5 words decide whether people keep watching, so lead with the tension, the twist or the
+    punchline, never a slow setup. It must be readable in under 2 seconds and make people want to watch to
+    the end, rewatch, or say something in the comments (disagree, rate, tag a friend, share their own
+    fail). It must NOT just describe or retell what happens ("Red car jumps off a cliff in GTA V" is bad)
+    and must not beg ("Follow for more!", "Like and share"). Don't name the game (the keywords do that).
+    VARY THE STYLE: every caption in your answer must use a different style from this list, and don't
+    reuse the same sentence pattern or opening word twice:
       - deadpan understatement: "Minor setback."
       - fake news headline: "BREAKING: local driver discovers brakes are optional"
       - POV: "POV: you said 'watch this' one second ago"
@@ -141,20 +156,24 @@ private val CAPTION_RULES = """
       - challenge / question to viewers: "Rate this landing 1-10"
       - mini story in two short sentences: "He had one job. He did a different job."
       - single word or two words with an emoji: "Unbothered. 😌"
-  - hashtags: 12-18, no '#', no spaces, ordered by relevance. The FIRST 5 are the only ones Instagram gets
-    (its limit), so make them the best specific ones: 1-2 for the game (e.g. gt7, granturismo7), 2-3 for
-    the moment (e.g. simracing, gamingfails, clutchplay). After those add many more for TikTok reach: more
-    game / genre / franchise tags (e.g. racinggames, openworld, gtaonline), mood tags matching the clip
-    (e.g. funnymoments, epicfail, satisfying, rage, jumpscare), platform / community tags (e.g. ps5,
-    playstation, ps5share, gamer, gamingcommunity, gamingclips, gamingmoments, gametok) and at most two
-    broad discovery tags (e.g. fyp, foryou). Mix them up per clip: don't send the same tag list every time.
+  - keywords: 10-15 search phrases, lowercase, no '#', no commas inside a phrase, each 1-4 words, ordered
+    by relevance (the first ones weigh most). Write what people actually type into TikTok / Instagram
+    search, not tag mash-ups: "gran turismo 7" not "granturismo7". Include, in roughly this order:
+      - the game: full name plus its common short name (e.g. gran turismo 7, gt7; gta 5, gta online)
+      - the exact moment as a search phrase combining game + what happens (e.g. gt7 crash, gta 5 funny
+        moments, elden ring boss fight, best save ever)
+      - the moment type / mood (e.g. epic fail, insane jump, clutch play, funny glitch, satisfying drift)
+      - genre / community (e.g. sim racing, racing games, open world, souls like)
+      - platform and broad gaming discovery (e.g. ps5, playstation 5, ps5 gameplay, gaming clips, gamer)
+    Every keyword must fit this clip (no unrelated trending words, no fyp / foryou / viral: they mean
+    nothing without '#' and look like spam). Mix them up per clip: don't send the same list every time.
 """.trim('\n')
 
-/** `recaption`: new caption + hashtags for clips that already exist, from what clips.json says about them. */
+/** `recaption`: new caption + keywords for clips that already exist, from what clips.json says about them. */
 private val RECAPTION_PROMPT = """
 You write the post text for short gameplay clips (TikTok / Instagram Reels) cut from a PlayStation 5 stream.
 You can't see the clips: for each one you get its file name, game, category, a plain label, one sentence on
-what happens, and its old caption. Write a NEW caption and new hashtags for every clip listed, keeping each
+what happens, and its old caption. Write a NEW caption and new keywords for every clip listed, keeping each
 file name exactly as given. The new caption must be clearly different from the old one (another style, other
 words). Everything is in English.
 $CAPTION_RULES
@@ -162,12 +181,12 @@ $CAPTION_RULES
 
 private val RECAPTION_SCHEMA = """
 {"type":"object","additionalProperties":false,"required":["captions"],"properties":{"captions":{"type":"array","items":{
-"type":"object","additionalProperties":false,"required":["file","caption","hashtags"],
+"type":"object","additionalProperties":false,"required":["file","caption","keywords"],
 "properties":{"file":{"type":"string"},"caption":{"type":"string"},
-"hashtags":{"type":"array","maxItems":20,"items":{"type":"string"}}}}}}}
+"keywords":{"type":"array","maxItems":20,"items":{"type":"string"}}}}}}}
 """.trimIndent().replace("\n", "")
 
-@Serializable private data class NewCaption(val file: String, val caption: String, val hashtags: List<String>)
+@Serializable private data class NewCaption(val file: String, val caption: String, val keywords: List<String>)
 @Serializable private data class NewCaptions(val captions: List<NewCaption>)
 
 private val SYSTEM_PROMPT = """
@@ -198,7 +217,7 @@ Rules:
   (it will be dropped). Replays and photo modes count as cutscenes too.
 - Score honestly (1-10). Most footage is not clip-worthy; returning zero clips for a dull section is correct.
 - game: the game's name if you can tell from the HUD, title cards or visuals, else "".
-- Everything is in English. The caption + hashtags are posted as the TikTok / Instagram Reel caption:
+- Everything is in English. The caption + keywords are posted as the TikTok / Instagram Reel description:
   - title: plain label of the moment, for file names and review notes only (not posted). Max 60 characters,
     e.g. "Muscle car launches off the cliff".
 $CAPTION_RULES
@@ -262,7 +281,7 @@ class Clipper(private val cfg: ClipConfig) {
             val out = picked.mapIndexedNotNull { n, c ->
                 val name = "%02d_%s_%s.mp4".format(n + 1, c.category, slug(c.title))
                 if (render(video, File(outDir, name), c)) {
-                    ClipOut(name, c.startSec, c.endSec, c.category, c.score, c.title, c.caption, cleanHashtags(c.hashtags, MAX_STORED_HASHTAGS), c.reason, c.game,
+                    ClipOut(name, c.startSec, c.endSec, c.category, c.score, c.title, c.caption, cleanKeywords(c.keywords), c.reason, c.game,
                         framing = if (renderStyle(c) == "crop") "vertical" else "horizontal")
                 } else null
             }
@@ -413,7 +432,7 @@ class Clipper(private val cfg: ClipConfig) {
             if (c.framing == "vertical" || !f.exists()) continue
             if (posted[c.file]?.mediaId != null) { log("  ${c.file}: already posted, left as is"); continue }
             val tmp = File(dir, "${f.nameWithoutExtension}.rezoom.tmp.mp4")
-            val idea = ClipIdea(c.startSec, c.endSec, c.category, c.score, c.title, c.caption, c.hashtags, c.reason, c.game)
+            val idea = ClipIdea(c.startSec, c.endSec, c.category, c.score, c.title, c.caption, c.keywords, c.reason, c.game)
             if (render(video, tmp, idea, style = "blur")) {
                 java.nio.file.Files.move(tmp.toPath(), f.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
                 log("  ${c.file}: re-rendered (zoom ${cfg.zoom})")
@@ -426,7 +445,7 @@ class Clipper(private val cfg: ClipConfig) {
     }
 
     /**
-     * `recaption`: asks Claude for a new caption + hashtags for [clips] of [dir] (same moments, files and
+     * `recaption`: asks Claude for a new caption + keywords for [clips] of [dir] (same moments, files and
      * scores), from the label / description stored in clips.json, then saves clips.json and captions.md.
      * Returns how many clips got new text.
      */
@@ -439,7 +458,7 @@ class Clipper(private val cfg: ClipConfig) {
                 append("  label: ${it.title}\n  what happens: ${it.reason}\n  old caption: ${it.caption}\n")
             }
             append("\nPrefer these caption styles (in this order): ${CAPTION_STYLES.shuffled().take(4).joinToString(", ")}.")
-            append("\nWrite the new caption and hashtags for every clip above.")
+            append("\nWrite the new caption and keywords for every clip above.")
         }
         val promptFile = File(dir, ".recaption-prompt.txt").apply { writeText(RECAPTION_PROMPT) }
         val res = try {
@@ -457,7 +476,7 @@ class Clipper(private val cfg: ClipConfig) {
         val all = readClips(dir).map { c ->
             val n = fresh[c.file] ?: return@map c
             log("  ${c.file}: ${n.caption.trim()}")
-            c.copy(caption = n.caption.trim(), hashtags = cleanHashtags(n.hashtags, MAX_STORED_HASHTAGS))
+            c.copy(caption = n.caption.trim(), keywords = cleanKeywords(n.keywords))
         }
         File(dir, "clips.json").writeText(prettyJson.encodeToString(all))
         writeCaptionsMd(dir, all)
@@ -581,25 +600,24 @@ fun writeManualNote(video: File, reason: String, fix: String, folder: File = cli
     Telegram.notify("⚠ <b>No shorts</b> for <code>${Telegram.esc(video.name)}</code>\n${Telegram.esc(reason)}\nFix: ${Telegram.esc(fix)}")
 }
 
-/** captions.md: every clip's caption + hashtags, for reading / copying by hand. */
+/** captions.md: every clip's caption + keywords, for reading / copying by hand. */
 private fun writeCaptionsMd(dir: File, clips: List<ClipOut>) = File(dir, "captions.md").writeText(clips.joinToString("\n\n") {
     "## ${it.file}\n**${it.title}** (${it.category}, ${it.score}/10, ${fmt(it.startSec)}–${fmt(it.endSec)}, ${it.framing})\n\n" +
-        "${it.caption}\n\n${it.hashtags.joinToString(" ") { h -> "#$h" }}"
+        "${it.caption}\n\n${it.keywords.joinToString(", ")}"
 } + "\n")
 
 private fun fmt(sec: Long) = if (sec >= 3600) "%d:%02d:%02d".format(sec / 3600, sec % 3600 / 60, sec % 60)
 else "%d:%02d".format(sec / 60, sec % 60)
 
-/** Strip '#'/spaces/punctuation, drop duplicates, keep at most [max] (Instagram allows 5 per post). */
-fun cleanHashtags(tags: List<String>, max: Int = MAX_HASHTAGS): List<String> = tags
-    .map { it.replace(Regex("""[^\p{L}\p{N}_]"""), "") }
+/** Strip '#' and punctuation, collapse spaces, lowercase, drop duplicates, keep at most [max]. */
+fun cleanKeywords(words: List<String>, max: Int = MAX_KEYWORDS): List<String> = words
+    .map { it.replace(Regex("""[^\p{L}\p{N}' -]"""), " ").replace(Regex("""\s+"""), " ").trim().lowercase() }
     .filter { it.isNotEmpty() }
-    .distinctBy { it.lowercase() }
+    .distinct()
     .take(max)
 
-const val MAX_HASHTAGS = 5
-/** All hashtags kept in clips.json (TikTok gets them all, Instagram the first [MAX_HASHTAGS]). */
-const val MAX_STORED_HASHTAGS = 20
+/** Keywords kept in clips.json and posted (plain words, so Instagram's 5-hashtag limit doesn't apply). */
+const val MAX_KEYWORDS = 20
 
 /** Caption styles from the system prompt; each Claude run gets a different few to lean on. */
 private val CAPTION_STYLES = listOf(

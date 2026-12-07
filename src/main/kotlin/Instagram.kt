@@ -315,11 +315,11 @@ class Instagram(private val envToken: String, private val tokenFile: File) : Pos
 }
 
 /**
- * Post caption: the short reaction line, then hashtags. Instagram gets the first 5 (its limit),
- * TikTok ([maxTags] = [MAX_STORED_HASHTAGS]) all of them. Edit them in clips.json.
+ * Post description: the hook line, a blank line, then the search keywords separated by commas
+ * (same text on Instagram and TikTok). Edit them in clips.json.
  */
-fun caption(c: ClipOut, maxTags: Int = MAX_HASHTAGS) =
-    listOf(c.caption, cleanHashtags(c.hashtags, maxTags).joinToString(" ") { "#$it" })
+fun caption(c: ClipOut) =
+    listOf(c.caption, cleanKeywords(c.keywords).joinToString(", "))
         .map { it.trim() }.filter { it.isNotEmpty() }.joinToString("\n\n").take(2200)
 
 // ---------- fallback versions (temp files, the caller deletes them); shared with TikTok ----------
