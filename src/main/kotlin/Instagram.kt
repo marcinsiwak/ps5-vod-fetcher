@@ -138,7 +138,12 @@ class Instagram(private val envToken: String, private val tokenFile: File) : Pos
      * If Instagram refuses the clip, it tries a re-encoded copy (fixes format problems), then a muted one
      * (game music Instagram won't take). Returns media id, permalink and what was done (null = nothing).
      */
-    fun postReel(video: File, caption: String): Triple<String, String?, String?> {
+    fun postReel(video: File, caption: String) = publish(video, caption, story = false)
+
+    /** Same as [postReel] for a Story: STORIES media, no caption (the API takes none for Stories). */
+    fun postStory(video: File) = publish(video, "", story = true)
+
+    private fun publish(video: File, caption: String, story: Boolean): Triple<String, String?, String?> {
         val tok = token()
         val (igId, _) = account()
         var containerId: String? = null
@@ -148,7 +153,7 @@ class Instagram(private val envToken: String, private val tokenFile: File) : Pos
             val v = try { make() } catch (e: Exception) { log("Instagram: ${e.message}"); continue }
             try {
                 if (v.audio != null) log("Instagram: trying ${video.name} ${v.audio}…")
-                val id = upload(v.file, caption, tok, igId, if (v.audio == null) UPLOAD_TRIES else 1)
+                val id = upload(v.file, caption, tok, igId, if (v.audio == null) UPLOAD_TRIES else 1, story)
                 waitProcessed(id, tok)
                 containerId = id
                 audio = v.audio
@@ -193,7 +198,7 @@ class Instagram(private val envToken: String, private val tokenFile: File) : Pos
      * `ig-test`: uploads [video] and waits for Instagram to process it, but does NOT publish
      * (the unpublished container expires by itself). [variant]: "" as is, "safe" or "mute".
      */
-    fun testUpload(video: File, variant: String) {
+    fun testUpload(video: File, variant: String, story: Boolean = false) {
         val tok = token()
         val (igId, _) = account()
         val file = when (variant) {
@@ -203,8 +208,9 @@ class Instagram(private val envToken: String, private val tokenFile: File) : Pos
             else -> error("unknown variant '$variant'")
         }
         try {
-            log("Instagram test: uploading ${video.name}${if (variant.isEmpty()) "" else " ($variant)"}, ${file.length() / 1024} KB, not publishing…")
-            val id = upload(file, "test", tok, igId, 1)
+            log("Instagram test: uploading ${video.name}${if (variant.isEmpty()) "" else " ($variant)"} as a " +
+                "${if (story) "Story" else "Reel"}, ${file.length() / 1024} KB, not publishing…")
+            val id = upload(file, if (story) "" else "test", tok, igId, 1, story)
             log("Instagram test: upload OK, waiting for processing…")
             waitProcessed(id, tok)
             log("Instagram test: OK, Instagram accepted it (not published)")
@@ -213,20 +219,19 @@ class Instagram(private val envToken: String, private val tokenFile: File) : Pos
         }
     }
 
-    /** Creates a Reel container and uploads [video] into it, up to [tries] times. Returns the container id. */
-    private fun upload(video: File, caption: String, tok: String, igId: String, tries: Int): String {
+    /** Creates a Reel (or Story) container and uploads [video] into it, up to [tries] times. Returns the container id. */
+    private fun upload(video: File, caption: String, tok: String, igId: String, tries: Int, story: Boolean = false): String {
         var containerId = ""
         for (attempt in 1..tries) {
-            val container = postForm(
-                "$api/$igId/media",
-                mapOf(
-                    "media_type" to "REELS",
-                    "upload_type" to "resumable",
-                    "caption" to caption,
-                    "share_to_feed" to "true",
-                    "access_token" to tok,
-                ),
+            val form = if (story) mapOf("media_type" to "STORIES", "upload_type" to "resumable", "access_token" to tok)
+            else mapOf(
+                "media_type" to "REELS",
+                "upload_type" to "resumable",
+                "caption" to caption,
+                "share_to_feed" to "true",
+                "access_token" to tok,
             )
+            val container = postForm("$api/$igId/media", form)
             containerId = container.str("id")
             val uploadUri = container["uri"]?.jsonPrimitive?.content
                 ?: "https://rupload.facebook.com/ig-api-upload/v27.0/$containerId"
@@ -270,19 +275,29 @@ class Instagram(private val envToken: String, private val tokenFile: File) : Pos
      * Posts one clip and records the result in posted.json (a failure counts as an attempt).
      * Waits until [POST_GAP] has passed since the previous Reel, also across processes (see [PostGap]).
      */
-    override fun postClip(dir: File, c: ClipOut): PostResult {
+    override fun postClip(dir: File, c: ClipOut): PostResult = postTo(platform, gap, dir, c) { postReel(it, caption(c)) }
+
+    /** Posts the folder's s01_… Story clips (same token and account, own queue and state: stories.json). */
+    fun stories(): Poster = object : Poster {
+        override val platform = Platform.STORY
+        private val gap = PostGap(Platform.STORY)
+        override fun ready() = this@Instagram.ready()
+        override fun postClip(dir: File, c: ClipOut) = postTo(platform, gap, dir, c) { postStory(it) }
+    }
+
+    private fun postTo(p: Platform, gap: PostGap, dir: File, c: ClipOut, post: (File) -> Triple<String, String?, String?>): PostResult {
         gap.waitTurn()
-        log("Instagram: posting ${dir.name}/${c.file} (score ${c.score}/10)…")
+        log("${p.label}: posting ${dir.name}/${c.file} (score ${c.score}/10)…")
         try {
-            val (mediaId, link, audio) = postReel(File(dir, c.file), caption(c))
-            recordAttempt(dir, c, platform, mediaId = mediaId, permalink = link, audio = audio)
-            log("Instagram: posted ${c.file}${audio?.let { " ($it)" } ?: ""} → ${link ?: mediaId}")
-            if (audio != null) Telegram.notify("🔇 <b>Instagram</b> took <code>${Telegram.esc("${dir.name}/${c.file}")}</code> " +
+            val (mediaId, link, audio) = post(File(dir, c.file))
+            recordAttempt(dir, c, p, mediaId = mediaId, permalink = link, audio = audio)
+            log("${p.label}: posted ${c.file}${audio?.let { " ($it)" } ?: ""} → ${link ?: mediaId}")
+            if (audio != null) Telegram.notify("🔇 <b>${p.label}</b> took <code>${Telegram.esc("${dir.name}/${c.file}")}</code> " +
                 "only <b>$audio</b>.\n${Telegram.esc(link ?: mediaId)}\n" +
-                "To post it with music, delete that Reel and post the clip by hand from the app.")
+                "To post it with music, delete that ${p.noun} and post the clip by hand from the app.")
             return PostResult.POSTED
         } catch (e: Exception) {
-            recordAttempt(dir, c, platform, error = e.message)
+            recordAttempt(dir, c, p, error = e.message)
             return PostResult.FAILED
         } finally {
             gap.markPosted()

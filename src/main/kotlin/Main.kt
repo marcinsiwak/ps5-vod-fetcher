@@ -279,6 +279,27 @@ fun command(args: Array<String>) {
         log("Done: $total clip(s) re-rendered with CLIP_ZOOM=${ClipConfig().zoom}")
         return
     }
+    // Re-render Stories with the current Story settings (replay speed, prompt, zoom): ps5-vod-fetcher restory [clips folder...]
+    // (no folder = every folder still in the Story queue). Same moments, no Claude call.
+    if (args.firstOrNull() == "restory") {
+        val cfg = Config()
+        val clipper = Clipper(ClipConfig())
+        val dirs = args.drop(1).map { File(it) }.ifEmpty {
+            clipsDir().listFiles { f -> f.isDirectory && File(f, "clips.json").exists() && !File(f, Platform.STORY.doneFile).exists() }
+                ?.sortedBy { it.name }.orEmpty()
+        }
+        var total = 0
+        for (dir in dirs) {
+            if (!File(dir, "clips.json").exists() || clipsFor(dir, Platform.STORY).isEmpty()) continue
+            val vod = vodForClipFolder(cfg, dir)
+                ?: run { log("${dir.name}: the VOD is no longer in ${cfg.downloadDir.path} (deleted after VOD_RETENTION_DAYS?), skipped"); null }
+                ?: continue
+            log("${dir.name}: re-rendering Stories from ${vod.name}…")
+            total += clipper.restory(dir, vod)
+        }
+        log(if (total == 0) "No Stories re-rendered (none waiting, or their VODs are gone)" else "Done: $total Story(s) re-rendered")
+        return
+    }
     // New captions + keywords (current caption rules) for clips not posted yet: ps5-vod-fetcher recaption [clips folder...]
     // (no folder = every folder still in a posting queue). Moments, files and scores stay the same.
     if (args.firstOrNull() == "recaption") {
@@ -356,16 +377,17 @@ fun command(args: Array<String>) {
         dirs.forEach { postFolder(ig, File(it), all) }
         return
     }
-    // What gets posted when (both platforms): ps5-vod-fetcher queue
-    // Drop everything waiting, post only new VODs from now on: ps5-vod-fetcher queue clear [--ig|--tiktok]
-    // Post the next N queued clips now instead of waiting for their time: ps5-vod-fetcher queue post [N|all] [--ig|--tiktok]
-    // Without a flag, clear/post act on Instagram only (as before TikTok existed).
+    // What gets posted when (every platform): ps5-vod-fetcher queue
+    // Drop everything waiting, post only new VODs from now on: ps5-vod-fetcher queue clear [--ig|--story|--tiktok]
+    // Post the next N queued clips now instead of waiting for their time: ps5-vod-fetcher queue post [N|all] [--ig|--story|--tiktok]
+    // Without a flag, clear/post act on Instagram Reels only (as before the other platforms existed).
     if (args.firstOrNull() == "queue") {
-        val usage = "Usage: queue | queue clear [--ig|--tiktok] | queue post [N|all] [--ig|--tiktok]"
+        val flags = Platform.entries.joinToString("|") { it.flag }
+        val usage = "Usage: queue | queue clear [$flags] | queue post [N|all] [$flags]"
         val rest = args.drop(1).toMutableList()
-        val p = if (rest.remove(Platform.TIKTOK.flag)) Platform.TIKTOK else { rest.remove(Platform.INSTAGRAM.flag); Platform.INSTAGRAM }
+        val p = Platform.entries.firstOrNull { rest.remove(it.flag) } ?: Platform.INSTAGRAM
         return when (rest.getOrNull(0)) {
-            null -> printQueue(listOfNotNull(Platform.INSTAGRAM, Platform.TIKTOK.takeIf { TikTok.fromEnv() != null }))
+            null -> printQueue(activePlatforms())
             "clear" -> clearQueue(p, PostConfig.fromEnv(p))
             "post" -> {
                 val n = when (val a = rest.getOrNull(1)) {
@@ -441,6 +463,28 @@ fun command(args: Array<String>) {
         dirs.forEach { postFolder(tt, File(it), all) }
         return
     }
+    // Post Stories now: ps5-vod-fetcher story post <clips folder> [more folders ...] [--all]
+    if (args.firstOrNull() == "story") {
+        if (args.getOrNull(1) != "post") error("Usage: story post <clips folder> [more folders ...] [--all]")
+        val all = "--all" in args
+        val dirs = args.drop(2).filter { it != "--all" }
+        if (dirs.isEmpty()) error("Usage: story post <clips folder> [more folders ...] [--all]")
+        val st = poster(Platform.STORY)
+        dirs.forEach { postFolder(st, File(it), all) }
+        return
+    }
+    // Upload a Story without publishing, to see what Instagram rejects: ps5-vod-fetcher story-test <video> [--safe|--mute]
+    if (args.firstOrNull() == "story-test") {
+        val ig = Instagram.fromEnv() ?: error("Set IG_ACCESS_TOKEN first")
+        val video = args.drop(1).firstOrNull { !it.startsWith("--") } ?: error("Usage: story-test <video.mp4> [--safe|--mute]")
+        val variant = when {
+            "--mute" in args -> "mute"
+            "--safe" in args -> "safe"
+            else -> ""
+        }
+        try { ig.testUpload(File(video), variant, story = true) } catch (e: Exception) { log("Instagram test: FAILED: ${e.message}") }
+        return
+    }
     // Find your Telegram chat id / send a test message: ps5-vod-fetcher telegram-setup
     if (args.firstOrNull() == "telegram-setup") return Telegram.setup()
     // Check the Instagram token: ps5-vod-fetcher ig-check
@@ -463,14 +507,22 @@ fun command(args: Array<String>) {
         try { ig.testUpload(File(video), variant) } catch (e: Exception) { log("Instagram test: FAILED: ${e.message}") }
         return
     }
-    error("Unknown command '${args.first()}'. Use: list | rezoom [clips folder...] | recaption [clips folder...] | download <n|id|link> [--force] | clip-vod <n|id|link> [--max N] [--force] | clip [--max N] <video...> | post <clips folder...> [--all] | queue [clear | post [N|all]] [--ig|--tiktok] | yt-login | yt-check | ig-check | ig-test <video> [--safe|--mute] | tiktok-login | tiktok-check | tiktok-test <video> [--safe] | tiktok post <clips folder...> [--all] | telegram-setup")
+    error("Unknown command '${args.first()}'. Use: list | rezoom [clips folder...] | restory [clips folder...] | recaption [clips folder...] | download <n|id|link> [--force] | clip-vod <n|id|link> [--max N] [--force] | clip [--max N] <video...> | post <clips folder...> [--all] | story post <clips folder...> [--all] | queue [clear | post [N|all]] [--ig|--story|--tiktok] | yt-login | yt-check | ig-check | ig-test <video> [--safe|--mute] | story-test <video> [--safe|--mute] | tiktok-login | tiktok-check | tiktok-test <video> [--safe] | tiktok post <clips folder...> [--all] | telegram-setup")
 }
 
 /** The configured poster for [p], or an error saying what to set. */
 fun poster(p: Platform): Poster = when (p) {
     Platform.INSTAGRAM -> Instagram.fromEnv() ?: error("Set IG_ACCESS_TOKEN first")
     Platform.TIKTOK -> TikTok.fromEnv() ?: error("Set TIKTOK_CLIENT_KEY and TIKTOK_CLIENT_SECRET first (README → TikTok)")
+    Platform.STORY -> Instagram.fromEnv()?.stories() ?: error("Set IG_ACCESS_TOKEN first")
 }
+
+/** Platforms that are set up, in the order `queue` shows them. Stories come with Instagram. */
+fun activePlatforms(): List<Platform> = listOfNotNull(
+    Platform.INSTAGRAM,
+    Platform.STORY.takeIf { Instagram.fromEnv() != null },
+    Platform.TIKTOK.takeIf { TikTok.fromEnv() != null },
+)
 
 // ---------- Service: fetch + clip (daily or polling), post one Reel per posting time ----------
 fun service() {
@@ -492,6 +544,13 @@ fun service() {
         else -> "Instagram: one Reel at ${pc.times.joinToString(", ")} ${pc.zone}, best clips first, oldest VOD first" +
             (if (pc.autoPost) "" else " (only folders with an $APPROVED_MARKER file)") + ". See the plan with `queue`."
     })
+    val spc = PostConfig.fromEnv(Platform.STORY)
+    log(when {
+        ig == null -> "Instagram Stories OFF (come with IG_ACCESS_TOKEN)"
+        spc.times.isEmpty() -> "Instagram Stories: scheduled posting OFF (STORY_TIMES=off), post by hand with `story post <folder>`"
+        else -> "Instagram Stories: one Story at ${spc.times.joinToString(", ")} ${spc.zone}, from each VOD's s01_… story clips" +
+            if (ClipConfig().storyMax <= 0) " (STORY_MAX=0: no new ones are made)" else ""
+    })
     val tt = TikTok.fromEnv()
     val tpc = PostConfig.fromEnv(Platform.TIKTOK)
     log(when {
@@ -512,9 +571,11 @@ fun service() {
     class Schedule(val poster: Poster, val pc: PostConfig, var lastCheck: ZonedDateTime)
     val schedules = listOfNotNull(
         ig?.takeIf { pc.times.isNotEmpty() }?.let { Schedule(it, pc, ZonedDateTime.now(pc.zone)) },
+        ig?.takeIf { spc.times.isNotEmpty() }?.let { Schedule(it.stories(), spc, ZonedDateTime.now(spc.zone)) },
         tt?.takeIf { tpc.times.isNotEmpty() }?.let { Schedule(it, tpc, ZonedDateTime.now(tpc.zone)) },
     )
     logQueue(Platform.INSTAGRAM, pc)
+    if (ig != null) logQueue(Platform.STORY, spc)
     if (tt != null) logQueue(Platform.TIKTOK, tpc)
 
     var nextFetch = if (cfg.runAt != null) nextAt(cfg.runAt, cfg.runZone) else ZonedDateTime.now(cfg.runZone)

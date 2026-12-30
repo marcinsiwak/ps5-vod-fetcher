@@ -199,6 +199,24 @@ While the app is in development mode, it can only post to accounts added to the 
 2. Generate the token for that configuration and paste it into `IG_ACCESS_TOKEN=`.
 3. Run `./post.ps1 -Check`. The app finds the account through `me/assigned_instagram_accounts`; a user token whose Instagram is linked to a Page also works. System-user tokens don't expire, so `FB_APP_ID` and `FB_APP_SECRET` aren't needed.
 
+## 8a. Instagram Stories (automatic)
+Besides the Reel clips, each VOD gets up to `STORY_MAX` (default 4) **Story clips**: `s01_<title>.mp4`, `s02_…` in the same folder. They come from the same Claude run (no extra usage), but they are **separate moments**: never overlapping a Reel clip, 6-15 s, scoring 4+/10 (a Story only has to be worth watching twice, not go viral).
+
+**What a Story looks like** (made for people who tap through fast, with sound on):
+1. The moment itself, framed like Reels (vertical crop or the whole frame on blur, Claude picks).
+2. An **instant replay** of the payoff (`peakSec`): the 3 seconds around it again in slow motion (`STORY_REPLAY_SPEED`, default 0.5), with a `REPLAY x0.5` tag.
+3. A **reply prompt** over the last ~2 s, in big letters: a question Claude writes for that moment ("RATE IT 1-10", "SKILL OR LUCK?"). Replies are what Instagram ranks Stories by, and the API can't add polls or question stickers. `STORY_PROMPT=off` leaves it out.
+
+Text stays out of the areas Instagram covers (top: progress bar and name, bottom: reply bar). No emoji (ffmpeg can't draw them). The font is Anton (bundled in the Docker image); `STORY_FONT=/path/font.ttf` uses another, and outside Docker it falls back to Impact / Arial Bold / DejaVu Sans Bold.
+
+- **Posting:** its own queue, one Story at each time in `STORY_TIMES` (default `10:00,15:00,19:30`, so they don't collide with the Reels), with the same rules as Reels: oldest VOD first, best Story first, expiry under 7/10, 3 attempts, re-encoded / muted fallback, 5 minutes apart. Stories have no caption (the API takes none). It uses `IG_ACCESS_TOKEN`; nothing else to set up.
+- **State:** `stories.json` and `STORIES_DONE.txt` per folder. `captions.md` lists each Story with its prompt and slow-mo second.
+- **Only VODs clipped from now on** get Stories; older folders are left alone.
+- **Skipping one:** delete its `.mp4`. To change a prompt, edit `prompt` in `clips.json` and run `restory`.
+- **Tweak the look:** change `STORY_REPLAY_SPEED` / `STORY_PROMPT` / `CLIP_ZOOM`, then `restory` renders the waiting Stories again (same moments, no Claude call; needs the VOD still on disk).
+- **Commands:** `story post <folder> [--all]`, `queue post --story`, `queue clear --story`, `story-test <file>` (uploads without publishing).
+- **Off:** `STORY_MAX=0` makes no new ones, `STORY_TIMES=off` stops posting them.
+
 ## 8b. TikTok drafts (semi-automatic)
 TikTok has its **own queue**, with the same rules as Instagram: oldest VOD first, best clip first, expiry for clips under 7/10. At each time in `TIKTOK_TIMES` (default `12:00,17:00,21:00`) the next clip is sent **to your TikTok inbox as a draft**. You get a Telegram message containing only its description (caption + keywords), ready to copy. Open TikTok → Inbox, paste the caption, pick a sound and publish.
 
@@ -247,6 +265,7 @@ docker exec -it vod-fetcher /app/bin/ps5-vod-fetcher <command>
 | `clip-vod <n\|id\|link> --max N` | Same, but makes at most N clips (default `MAX_CLIPS`, 8). |
 | `clip-vod <n\|id\|link> --force` | Downloads the VOD again first, even if it's already there. |
 | `rezoom [clips folder…]` | Renders horizontal clips again with the current `CLIP_ZOOM`: same moments, captions and file names, no Claude call. With no folder, it does every folder still in the posting queue. Vertical, already posted and deleted clips are left alone. Needs the VOD still in `/data/vods` (kept `VOD_RETENTION_DAYS`). |
+| `restory [clips folder…]` | Renders Stories again with the current Story settings (`STORY_REPLAY_SPEED`, `STORY_PROMPT`, `CLIP_ZOOM`), same moments and file names, no Claude call. With no folder, every folder still in the Story queue. Posted and deleted Stories are left alone. Needs the VOD still in `/data/vods`. |
 | `recaption [clips folder…]` | Asks Claude for new captions + keywords (with the current caption rules) for clips not posted yet, from the label and description in `clips.json`: same moments, files and scores, no video work. With no folder, it does every folder still in a posting queue. Updates `clips.json` and `captions.md`. |
 | `clip <file.mp4> [more.mp4…]` | Clips video files already on disk, e.g. `/data/vods/<name>.mp4`. `--max N` works here too. If a VOD was clipped before, the new clips go to `name_2`, `name_3` and so on, so earlier clips are kept. |
 
@@ -255,8 +274,10 @@ docker exec -it vod-fetcher /app/bin/ps5-vod-fetcher <command>
 | Command | What it does |
 |---|---|
 | `queue` | Shows what will be posted when, for Instagram and (if set up) TikTok: posting time, score, clip, the caption line, and when each clip under 7/10 expires. |
-| `queue clear` | Drops everything waiting for Instagram, so only VODs clipped from now on get posted. Each cleared folder gets `POSTED.txt`; delete that file to put the folder back. Add `--tiktok` to clear the TikTok queue instead (`TIKTOK_DONE.txt`). |
-| `queue post [N\|all]` | Posts the next clip in the Instagram queue right now (or the next N, or all of them), in queue order and 5 minutes apart. The schedule then continues with what's left. Add `--tiktok` to send TikTok drafts instead. |
+| `queue clear` | Drops everything waiting for Instagram, so only VODs clipped from now on get posted. Each cleared folder gets `POSTED.txt`; delete that file to put the folder back. Add `--story` or `--tiktok` to clear the Story or TikTok queue instead (`STORIES_DONE.txt` / `TIKTOK_DONE.txt`). |
+| `queue post [N\|all]` | Posts the next clip in the Instagram queue right now (or the next N, or all of them), in queue order and 5 minutes apart. The schedule then continues with what's left. Add `--story` for Stories or `--tiktok` to send TikTok drafts instead. |
+| `story post <folder> [--all]` | Posts that folder's next Story (best first), or all of them. |
+| `story-test <file> [--safe\|--mute]` | Uploads a file as a Story and waits for Instagram to process it, without publishing. |
 
 **Instagram**
 

@@ -29,9 +29,14 @@ enum class Platform(
     val timesVar: String,
     /** CLI flag for `queue post` / `queue clear` */
     val flag: String,
+    /** which clips of a folder go here: [KIND_REEL] or [KIND_STORY] (see [ClipOut.kind]) */
+    val kind: String = KIND_REEL,
+    val defaultTimes: String = "12:00,17:00,21:00",
 ) {
     INSTAGRAM("Instagram", "posted.json", "POSTED.txt", "Reel", "POST_TIMES", "--ig"),
     TIKTOK("TikTok", "tiktok.json", "TIKTOK_DONE.txt", "draft", "TIKTOK_TIMES", "--tiktok"),
+    STORY("Instagram Story", "stories.json", "STORIES_DONE.txt", "Story", "STORY_TIMES", "--story",
+        KIND_STORY, "10:00,15:00,19:30"),
 }
 
 /** What happened to one post attempt. PAUSED = an account-side problem: not the clip's fault, stop for now. */
@@ -62,7 +67,7 @@ data class PostConfig(
 
     companion object {
         fun fromEnv(p: Platform = Platform.INSTAGRAM) = PostConfig(
-            times = parseTimes(p.timesVar, System.getenv(p.timesVar)?.takeIf { it.isNotBlank() } ?: "12:00,17:00,21:00"),
+            times = parseTimes(p.timesVar, System.getenv(p.timesVar)?.takeIf { it.isNotBlank() } ?: p.defaultTimes),
             zone = ZoneId.of(System.getenv("RUN_TZ")?.takeIf { it.isNotBlank() } ?: "Europe/Warsaw"),
             maxAgeDays = System.getenv("POST_MAX_AGE_DAYS")?.takeIf { it.isNotBlank() }?.toLong() ?: 7,
             autoPost = System.getenv("AUTO_POST")?.lowercase() != "false",
@@ -84,6 +89,9 @@ private val stateJson = Json { ignoreUnknownKeys = true; prettyPrint = true }
 
 fun readClips(dir: File): List<ClipOut> = stateJson.decodeFromString(File(dir, "clips.json").readText())
 
+/** The folder's clips that go to [p]: Reels for Instagram / TikTok, the s01_… Stories for Instagram Stories. */
+fun clipsFor(dir: File, p: Platform): List<ClipOut> = readClips(dir).filter { it.kind == p.kind }
+
 fun readPosted(dir: File, p: Platform = Platform.INSTAGRAM): Map<String, PostRecord> =
     File(dir, p.stateFile).takeIf { it.exists() }
         ?.let { stateJson.decodeFromString<Map<String, PostRecord>>(it.readText()) } ?: emptyMap()
@@ -94,7 +102,7 @@ fun writePosted(dir: File, posted: Map<String, PostRecord>, p: Platform = Platfo
 /** Clips not posted to [p] yet whose .mp4 still exists (deleted = rejected), best score first. */
 fun unposted(dir: File, p: Platform = Platform.INSTAGRAM): List<ClipOut> {
     val posted = readPosted(dir, p)
-    return readClips(dir).filter { File(dir, it.file).exists() && posted[it.file]?.mediaId == null }
+    return clipsFor(dir, p).filter { File(dir, it.file).exists() && posted[it.file]?.mediaId == null }
         .sortedWith(compareByDescending<ClipOut> { it.score }.thenBy { it.startSec })
 }
 
@@ -153,7 +161,9 @@ fun postQueue(p: Platform, pc: PostConfig, now: ZonedDateTime = ZonedDateTime.no
             val date = streamDate(dir, pc.zone)
             val items = unposted(dir, p).filter { !gaveUp(dir, it, p) }.map { QueueItem(dir, it, date) }
                 .filter { it.expiresAt(pc)?.isAfter(now) ?: true }
-            if (items.isEmpty() && finish) finishFolder(p, dir, pc, now) else queue += items
+            // a folder with nothing for this platform at all (e.g. no Stories: clipped before they existed) is just skipped
+            if (items.isEmpty() && finish) { if (clipsFor(dir, p).isNotEmpty()) finishFolder(p, dir, pc, now) }
+            else queue += items
         } catch (e: Exception) {
             log("Queue: skipping ${dir.name}: ${e.message}")
         }
@@ -165,7 +175,7 @@ fun postQueue(p: Platform, pc: PostConfig, now: ZonedDateTime = ZonedDateTime.no
 private fun finishFolder(p: Platform, dir: File, pc: PostConfig, now: ZonedDateTime, cleared: Boolean = false) {
     val posted = readPosted(dir, p)
     val date = streamDate(dir, pc.zone)
-    val lines = readClips(dir).sortedByDescending { it.score }.map { c ->
+    val lines = clipsFor(dir, p).sortedByDescending { it.score }.map { c ->
         val rec = posted[c.file]
         val status = when {
             rec?.mediaId != null -> "posted ${rec.permalink ?: rec.mediaId}" + (rec.audio?.let { " ($it)" } ?: "")
@@ -197,7 +207,11 @@ fun clearQueue(p: Platform, pc: PostConfig) {
     println("To put a folder back: delete its ${p.doneFile}. To post one clip anyway: ${manualPostCmd(p)} <folder>.")
 }
 
-fun manualPostCmd(p: Platform) = if (p == Platform.TIKTOK) "tiktok post" else "post"
+fun manualPostCmd(p: Platform) = when (p) {
+    Platform.INSTAGRAM -> "post"
+    Platform.TIKTOK -> "tiktok post"
+    Platform.STORY -> "story post"
+}
 
 /** Posts the first clip in [poster]'s queue (one per posting time). */
 fun postNext(poster: Poster, pc: PostConfig) {
@@ -304,7 +318,7 @@ private fun queueLines(pc: PostConfig, q: List<QueueItem>, now: ZonedDateTime, c
             exp != null && !exp.isAfter(slot) -> out += "  (expires ${exp.format(fmt)} before its turn)  ${c.score}/10  $name"
             else -> {
                 out += "  ${slot.format(fmt)}  ${c.score}/10  $name" + (exp?.let { "  [expires ${it.format(fmt)}]" } ?: "")
-                if (captions) out += "                   ${c.caption.lines().first().take(80)}"
+                if (captions) out += "                   ${(if (c.isStory) c.prompt else c.caption).lines().firstOrNull().orEmpty().take(80)}"
                 from = slot
             }
         }

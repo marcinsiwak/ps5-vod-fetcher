@@ -59,6 +59,12 @@ data class ClipConfig(
     val frameInterval: Int = System.getenv("CLIP_FRAME_INTERVAL")?.toInt() ?: 4,
     // the Claude Code CLI binary
     val claudeBin: String = System.getenv("CLAUDE_BIN") ?: "claude",
+    // Instagram Stories: separate short moments per VOD (0 = make none)
+    val storyMax: Int = System.getenv("STORY_MAX")?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 4,
+    // speed of the instant replay of a Story's peak (0.5 = half speed)
+    val replaySpeed: Double = (System.getenv("STORY_REPLAY_SPEED")?.trim()?.toDoubleOrNull() ?: 0.5).coerceIn(0.25, 1.0),
+    // the "RATE IT 1-10" question over a Story's last seconds
+    val storyPrompt: Boolean = System.getenv("STORY_PROMPT")?.trim()?.lowercase() != "off",
 ) {
     companion object {
         /** On when the `claude` CLI is installed (and CLIP_ENABLED isn't false). Login is checked per VOD (preflight). */
@@ -94,11 +100,27 @@ data class ClipConfig(
     /** vertical = centre crop to full-screen 9:16, horizontal = whole 16:9 frame on a blurred background */
     val framing: String = "horizontal",
 )
-@Serializable data class ClipIdeas(val clips: List<ClipIdea>)
+/** A short Instagram Story moment: separate footage from the Reel clips, with a slow-mo replay of [peakSec]. */
+@Serializable data class StoryIdea(
+    val startSec: Long,
+    val endSec: Long,
+    /** the payoff second, replayed in slow motion */
+    val peakSec: Long,
+    val category: String,
+    val score: Long,
+    val title: String,
+    /** question shown over the last seconds, e.g. "RATE IT 1-10" */
+    val prompt: String,
+    val reason: String,
+    val game: String = "",
+    val cutscene: Boolean = false,
+    val framing: String = "horizontal",
+)
+@Serializable data class ClipIdeas(val clips: List<ClipIdea>, val stories: List<StoryIdea> = emptyList())
 
 /** JSON Schema for `claude --json-schema`; the CLI returns a matching object in `structured_output`. */
 private val CLIP_SCHEMA = """
-{"type":"object","additionalProperties":false,"required":["clips"],"properties":{"clips":{"type":"array","items":{
+{"type":"object","additionalProperties":false,"required":["clips","stories"],"properties":{"clips":{"type":"array","items":{
 "type":"object","additionalProperties":false,
 "required":["startSec","endSec","category","score","title","caption","keywords","reason","game","cutscene","framing"],
 "properties":{
@@ -107,6 +129,16 @@ private val CLIP_SCHEMA = """
 "score":{"type":"integer","minimum":1,"maximum":10},
 "title":{"type":"string"},"caption":{"type":"string"},
 "keywords":{"type":"array","maxItems":20,"items":{"type":"string"}},"reason":{"type":"string"},
+"game":{"type":"string"},"cutscene":{"type":"boolean"},
+"framing":{"type":"string","enum":["vertical","horizontal"]}}}},
+"stories":{"type":"array","items":{
+"type":"object","additionalProperties":false,
+"required":["startSec","endSec","peakSec","category","score","title","prompt","reason","game","cutscene","framing"],
+"properties":{
+"startSec":{"type":"integer"},"endSec":{"type":"integer"},"peakSec":{"type":"integer"},
+"category":{"type":"string","enum":["gameplay","stunt","funny","unexpected"]},
+"score":{"type":"integer","minimum":1,"maximum":10},
+"title":{"type":"string"},"prompt":{"type":"string"},"reason":{"type":"string"},
 "game":{"type":"string"},"cutscene":{"type":"boolean"},
 "framing":{"type":"string","enum":["vertical","horizontal"]}}}}}}
 """.trimIndent().replace("\n", "")
@@ -122,7 +154,25 @@ private val CLIP_SCHEMA = """
     val game: String = "",
     /** vertical (centre crop) or horizontal (whole frame on blurred background), as rendered */
     val framing: String = "",
-)
+    /** "reel" (Reels / TikTok / Facebook) or "story" (Instagram Story, s01_….mp4); older files have only reels */
+    val kind: String = KIND_REEL,
+    /** Stories: the second replayed in slow motion */
+    val peakSec: Long? = null,
+    /** Stories: the question burned in over the last seconds */
+    val prompt: String = "",
+) {
+    val isStory get() = kind == KIND_STORY
+}
+
+const val KIND_REEL = "reel"
+const val KIND_STORY = "story"
+private const val STORY_MIN_LEN = 6L
+private const val STORY_MAX_LEN = 15L
+private const val STORY_MIN_SCORE = 4L
+/** Seconds of footage around the peak that get replayed. */
+private const val REPLAY_LEN = 3.0
+/** The prompt is on screen for this many seconds at the end. */
+private const val PROMPT_SECS = 2.2
 
 private const val TILE = 3                 // 3x3 contact sheet
 private const val SHEETS_PER_REQUEST = 20  // 20 sheets x 9 frames x 4s = 12 min of video per Claude CLI run
@@ -232,6 +282,25 @@ $CAPTION_RULES
   When unsure, choose horizontal: nothing important gets cut off.
 """.trimIndent()
 
+/** Story rules appended to [SYSTEM_PROMPT]; with STORY_MAX=0 Claude is told to return none. */
+private fun storyRules(storyMax: Int) = if (storyMax <= 0) "\nAlways return an empty \"stories\" list." else """
+
+Also find Instagram STORY moments ("stories" list). These are SEPARATE from the clips: a story must not
+overlap any clip you return, nor another story. A story is a single beat, not a sequence: the hit, the
+fail, the save, the reaction. Followers watch stories and tap through fast, so it must land at once.
+- $STORY_MIN_LEN-$STORY_MAX_LEN seconds. Start 1-2 seconds before the action, end on the payoff. No slow setup.
+- peakSec: the exact second of the payoff (impact, landing, fail, kill). It is replayed in slow motion
+  right after the story, so pick the most satisfying second to see again. It must be inside startSec-endSec.
+- score 1-10 like clips; a story can be smaller than a clip-worthy moment (fun, satisfying, a near-miss)
+  but still worth watching twice. Same rules as clips: no cutscenes, menus, loading or idle footage.
+- prompt: a question for followers to answer by replying, shown in big letters over the last seconds:
+  "RATE IT 1-10", "SKILL OR LUCK?", "WOULD YOU TRY THIS?", "WHAT WENT WRONG?". Max 24 characters,
+  UPPERCASE, only letters, digits, spaces and ? ! - (no emoji, no symbols, no arrows). Make it fit this
+  moment, and use a different question for each story.
+- title, reason, game, category, framing, cutscene: as for clips.
+- Return at most ${storyMax * 2} stories per section, best first; zero is fine if nothing fits.
+""".trimEnd()
+
 class Clipper(private val cfg: ClipConfig) {
     private val json = Json { ignoreUnknownKeys = true }
     private val prettyJson = Json { prettyPrint = true }
@@ -271,26 +340,37 @@ class Clipper(private val cfg: ClipConfig) {
             val sheets = contactSheets(video, work)
             log("Clipper: ${sheets.size} contact sheets, asking ${cfg.model}…")
 
-            val ideas = sheets.chunked(SHEETS_PER_REQUEST).withIndex().flatMap { (i, chunk) ->
+            val answers = sheets.chunked(SHEETS_PER_REQUEST).withIndex().map { (i, chunk) ->
                 val firstSheet = i * SHEETS_PER_REQUEST
                 askClaude(chunk, firstSheet, loudness, duration)
             }
+            val ideas = answers.flatMap { it.clips }
             val (picked, extra) = pick(ideas, duration)
-            log("Clipper: ${ideas.size} candidates → rendering ${picked.size}, ${extra.size} more worth checking")
+            val stories = pickStories(answers.flatMap { it.stories }, picked, duration)
+            log("Clipper: ${ideas.size} candidates → rendering ${picked.size}, ${extra.size} more worth checking" +
+                if (cfg.storyMax > 0) "; ${stories.size} stories" else "")
 
             val out = picked.mapIndexedNotNull { n, c ->
                 val name = "%02d_%s_%s.mp4".format(n + 1, c.category, slug(c.title))
                 if (render(video, File(outDir, name), c)) {
                     ClipOut(name, c.startSec, c.endSec, c.category, c.score, c.title, c.caption, cleanKeywords(c.keywords), c.reason, c.game,
-                        framing = if (renderStyle(c) == "crop") "vertical" else "horizontal")
+                        framing = if (renderStyle(c.framing) == "crop") "vertical" else "horizontal")
                 } else null
             }
-            File(outDir, "clips.json").writeText(prettyJson.encodeToString(out))
+            val storyOut = stories.mapIndexedNotNull { n, s ->
+                val c = ClipOut("s%02d_%s.mp4".format(n + 1, slug(s.title)), s.startSec, s.endSec, s.category, s.score, s.title,
+                    caption = "", reason = s.reason, game = s.game,
+                    framing = if (renderStyle(s.framing) == "crop") "vertical" else "horizontal",
+                    kind = KIND_STORY, peakSec = s.peakSec, prompt = cleanPrompt(s.prompt))
+                c.takeIf { renderStory(video, File(outDir, c.file), it) }
+            }
+            val all = out + storyOut
+            File(outDir, "clips.json").writeText(prettyJson.encodeToString(all))
             ClippedLog.add(video)
-            writeCaptionsMd(outDir, out)
+            writeCaptionsMd(outDir, all)
             writeWorthChecking(File(outDir, WORTH_CHECKING), video, extra)
-            log("Clipper: saved ${out.size} clips to ${outDir.path}" +
-                if (extra.isNotEmpty()) " (+${extra.size} more moments listed in $WORTH_CHECKING)" else "")
+            log("Clipper: saved ${out.size} clips" + (if (storyOut.isNotEmpty()) " + ${storyOut.size} stories" else "") +
+                " to ${outDir.path}" + if (extra.isNotEmpty()) " (+${extra.size} more moments listed in $WORTH_CHECKING)" else "")
             return outDir
         } catch (e: ClipBlocked) { // e.g. credit ran out mid-VOD
             writeManualNote(video, e.message!!, e.fix, outDir)
@@ -339,7 +419,7 @@ class Clipper(private val cfg: ClipConfig) {
     }
 
     // ---------- 3. ask Claude (Claude Code CLI on your subscription, no API key) ----------
-    private fun askClaude(sheets: List<File>, firstSheet: Int, loud: DoubleArray, duration: Double): List<ClipIdea> {
+    private fun askClaude(sheets: List<File>, firstSheet: Int, loud: DoubleArray, duration: Double): ClipIdeas {
         val perSheet = (TILE * TILE * cfg.frameInterval).toLong()
         val from = firstSheet * perSheet
         val to = min(duration.toLong(), (firstSheet + sheets.size) * perSheet)
@@ -363,16 +443,18 @@ class Clipper(private val cfg: ClipConfig) {
         val res = callClaude(
             "section ${fmt(from)}–${fmt(to)}", sheets.first().parentFile, prompt,
             "--tools", "Read", "--allowedTools", "Read", "--json-schema", CLIP_SCHEMA,
-            "--system-prompt-file", File(sheets.first().parentFile, "system-prompt.txt").apply { writeText(SYSTEM_PROMPT) }.path,
+            "--system-prompt-file", File(sheets.first().parentFile, "system-prompt.txt")
+                .apply { writeText(SYSTEM_PROMPT + storyRules(cfg.storyMax)) }.path,
         )
         val structured = res["structured_output"] as? JsonObject
         if (structured == null) {
             log("Clipper: no structured answer for section ${fmt(from)}–${fmt(to)}, skipping " +
                 "(${res["result"]?.jsonPrimitive?.contentOrNull?.take(200)})")
-            return emptyList()
+            return ClipIdeas(emptyList())
         }
-        val ideas = json.decodeFromJsonElement<ClipIdeas>(structured).clips
-        log("Clipper: section ${fmt(from)}–${fmt(to)} → ${ideas.size} candidates")
+        val ideas = json.decodeFromJsonElement<ClipIdeas>(structured)
+        log("Clipper: section ${fmt(from)}–${fmt(to)} → ${ideas.clips.size} candidates" +
+            if (cfg.storyMax > 0) ", ${ideas.stories.size} story moments" else "")
         return ideas
     }
 
@@ -394,6 +476,28 @@ class Clipper(private val cfg: ClipConfig) {
         return good.take(cfg.maxClips).sortedBy { it.startSec } to good.drop(cfg.maxClips).sortedBy { it.startSec }
     }
 
+    /**
+     * Best Story moments scoring [STORY_MIN_SCORE]+, [STORY_MIN_LEN]-[STORY_MAX_LEN] s, overlapping neither a
+     * rendered Reel clip ([reels]) nor each other; at most STORY_MAX, in stream order. Leftovers are dropped.
+     */
+    private fun pickStories(ideas: List<StoryIdea>, reels: List<ClipIdea>, duration: Double): List<StoryIdea> {
+        if (cfg.storyMax <= 0) return emptyList()
+        val total = duration.toLong()
+        if (total < STORY_MIN_LEN) return emptyList()
+        val good = mutableListOf<StoryIdea>()
+        for (raw in ideas.sortedByDescending { it.score }) {
+            if (raw.score < STORY_MIN_SCORE || good.size >= cfg.storyMax) break
+            if (raw.cutscene) continue
+            val start = raw.startSec.coerceIn(0, total - STORY_MIN_LEN)
+            val end = raw.endSec.coerceIn(start + STORY_MIN_LEN, min(start + STORY_MAX_LEN, total))
+            val s = raw.copy(startSec = start, endSec = end, peakSec = raw.peakSec.coerceIn(start, end))
+            val overlaps = reels.any { it.startSec < s.endSec && s.startSec < it.endSec } ||
+                good.any { it.startSec < s.endSec && s.startSec < it.endSec }
+            if (!overlaps) good += s
+        }
+        return good.sortedBy { it.startSec }
+    }
+
     /** Moments Claude rated worth posting that didn't make the MAX_CLIPS cut, with time ranges to cut by hand. */
     private fun writeWorthChecking(file: File, video: File, extra: List<ClipIdea>) {
         if (extra.isEmpty()) { file.delete(); return }
@@ -411,9 +515,9 @@ class Clipper(private val cfg: ClipConfig) {
 
     // ---------- 5. render vertical 1080x1920 ----------
     /** CLIP_STYLE=crop/blur forces one style; auto follows Claude's framing pick. */
-    private fun renderStyle(c: ClipIdea) = when (cfg.style) {
+    private fun renderStyle(framing: String) = when (cfg.style) {
         "crop", "blur" -> cfg.style
-        else -> if (c.framing == "vertical") "crop" else "blur"
+        else -> if (framing == "vertical") "crop" else "blur"
     }
 
     /** Width the 16:9 frame is scaled to before the middle 1080 px are kept (even, for H.264). */
@@ -429,7 +533,7 @@ class Clipper(private val cfg: ClipConfig) {
         var done = 0
         for (c in readClips(dir)) {
             val f = File(dir, c.file)
-            if (c.framing == "vertical" || !f.exists()) continue
+            if (c.isStory || c.framing == "vertical" || !f.exists()) continue // stories: see restory
             if (posted[c.file]?.mediaId != null) { log("  ${c.file}: already posted, left as is"); continue }
             val tmp = File(dir, "${f.nameWithoutExtension}.rezoom.tmp.mp4")
             val idea = ClipIdea(c.startSec, c.endSec, c.category, c.score, c.title, c.caption, c.keywords, c.reason, c.game)
@@ -483,24 +587,121 @@ class Clipper(private val cfg: ClipConfig) {
         return fresh.size
     }
 
-    private fun render(video: File, out: File, c: ClipIdea, style: String = renderStyle(c)): Boolean {
-        val vf = when (style) {
-            "crop" -> "scale=-2:1920,crop=1080:1920,setsar=1"
-            else -> "split[a][b];" +
-                "[a]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,boxblur=8:2,scale=1080:1920[bg];" +
-                "[b]scale=${zoomWidth()}:-2,crop=1080:ih[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1"
+    /**
+     * `restory`: renders [dir]'s Stories again from [video] with the current Story settings (replay speed, prompt,
+     * zoom), same moments and file names. Posted and deleted Stories are left alone. Returns how many were re-rendered.
+     */
+    fun restory(dir: File, video: File): Int {
+        val posted = readPosted(dir, Platform.STORY)
+        var done = 0
+        for (c in readClips(dir).filter { it.isStory }) {
+            val f = File(dir, c.file)
+            if (!f.exists()) continue
+            if (posted[c.file]?.mediaId != null) { log("  ${c.file}: already posted, left as is"); continue }
+            val tmp = File(dir, "${f.nameWithoutExtension}.restory.tmp.mp4")
+            if (renderStory(video, tmp, c)) {
+                java.nio.file.Files.move(tmp.toPath(), f.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                log("  ${c.file}: re-rendered")
+                done++
+            } else {
+                tmp.delete()
+            }
         }
+        return done
+    }
+
+    /**
+     * Filter chain from [inp] to [out] that fills 1080x1920: "crop" = centre crop, else the (zoomed) 16:9 frame
+     * on a blurred copy of itself. [t] keeps the inner labels unique when one graph has several chains.
+     */
+    private fun framing(inp: String, out: String, style: String, t: String) = when (style) {
+        "crop" -> "[$inp]scale=-2:1920,crop=1080:1920,setsar=1[$out]"
+        else -> "[$inp]split[${t}a][${t}b];" +
+            "[${t}a]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,boxblur=8:2,scale=1080:1920[${t}bg];" +
+            "[${t}b]scale=${zoomWidth()}:-2,crop=1080:ih[${t}fg];[${t}bg][${t}fg]overlay=(W-w)/2:(H-h)/2,setsar=1[$out]"
+    }
+
+    // Instagram limits: H.264 4:2:0, ≤25 Mbps video, stereo AAC ≤48 kHz / 128 kbps, moov atom first
+    private val encodeArgs = listOf(
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-maxrate", "20M", "-bufsize", "40M",
+        "-pix_fmt", "yuv420p", "-fpsmax", "60",
+        "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2", "-movflags", "+faststart",
+    )
+
+    private fun render(video: File, out: File, c: ClipIdea, style: String = renderStyle(c.framing)): Boolean {
         val ok = run(
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
             "-ss", c.startSec.toString(), "-i", video.path, "-t", (c.endSec - c.startSec).toString(),
-            "-filter_complex", vf,
-            // Instagram Reels limits: H.264 4:2:0, ≤25 Mbps video, stereo AAC ≤48 kHz / 128 kbps, moov atom first
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-maxrate", "20M", "-bufsize", "40M",
-            "-pix_fmt", "yuv420p", "-fpsmax", "60",
-            "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2", "-movflags", "+faststart", out.path,
+            "-filter_complex", framing("0:v", "v", style, "m"), "-map", "[v]", "-map", "0:a?",
+            *encodeArgs.toTypedArray(), out.path,
         )
         if (!ok) log("Clipper: ffmpeg failed rendering ${out.name}")
         return ok
+    }
+
+    /**
+     * A Story: the moment, then its peak again in slow motion (STORY_REPLAY_SPEED) with a REPLAY tag, and the
+     * reply prompt over the last [PROMPT_SECS] seconds (unless STORY_PROMPT=off). Text stays out of the zones
+     * Instagram covers (top ~250 px: progress bar + name, bottom ~340 px: reply bar). 30 fps, so the replay
+     * of 60 fps footage is real slow motion, not repeated frames.
+     */
+    fun renderStory(video: File, out: File, s: ClipOut): Boolean {
+        val len = (s.endSec - s.startSec).toDouble()
+        val replayLen = min(REPLAY_LEN, len)
+        val peak = (s.peakSec ?: (s.startSec + s.endSec) / 2).toDouble()
+        val replayStart = (peak - replayLen / 2).coerceIn(s.startSec.toDouble(), s.endSec - replayLen)
+        val speed = cfg.replaySpeed
+        val total = len + replayLen / speed
+        val style = if (s.framing == "vertical") "crop" else "blur"
+
+        val work = java.nio.file.Files.createTempDirectory("story-").toFile()
+        try {
+            // Text and font go in as files next to ffmpeg (relative names): nothing to escape in the filter graph
+            val font = storyFont()?.also { it.copyTo(File(work, "font.ttf")) }
+            if (font == null) log("Clipper: no font found for the Story text (set STORY_FONT), rendering ${out.name} without text")
+            fun text(name: String, value: String, opts: String): String {
+                File(work, name).writeText(value)
+                return "drawtext=fontfile=font.ttf:textfile=$name:fontcolor=white:$opts"
+            }
+            val tag = if (font == null) "" else "," + text("tag.txt", "REPLAY  x${fmtSpeed(speed)}",
+                "fontsize=58:x=64:y=290:box=1:boxcolor=0xE0245E@0.9:boxborderw=18")
+            val atempo = if (speed >= 0.5) "atempo=$speed" else "atempo=0.5,atempo=${speed / 0.5}"
+
+            val graph = mutableListOf(
+                framing("0:v", "f0", style, "a"),
+                "[f0]setpts=PTS-STARTPTS,fps=30,format=yuv420p[v0]",
+                framing("1:v", "f1", style, "b"),
+                "[f1]setpts=(PTS-STARTPTS)/$speed,fps=30,format=yuv420p$tag[v1]",
+                "[0:a]asetpts=PTS-STARTPTS,aresample=48000[a0]",
+                "[1:a]asetpts=PTS-STARTPTS,$atempo,aresample=48000[a1]",
+                "[v0][a0][v1][a1]concat=n=2:v=1:a=1[cv][ca]",
+            )
+            val lines = if (cfg.storyPrompt && font != null) promptLines(s.prompt) else emptyList()
+            if (lines.isEmpty()) graph += "[cv]null[ov]"
+            else {
+                // Bottom line ends 1520 px down (above the reply bar); fades in over 0.25 s
+                val from = "%.2f".format(java.util.Locale.ROOT, total - PROMPT_SECS)
+                val draws = lines.mapIndexed { i, line ->
+                    val y = 1520 - (lines.size - i) * 146
+                    text("prompt$i.txt", line, "fontsize=118:borderw=8:bordercolor=black:x=(w-text_w)/2:y=$y:" +
+                        "box=1:boxcolor=black@0.5:boxborderw=22:enable='gte(t,$from)':alpha='min(1,(t-$from)/0.25)'")
+                }
+                graph += "[cv]${draws.joinToString(",")}[ov]"
+            }
+
+            val ok = runIn(work,
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                "-ss", s.startSec.toString(), "-t", "%.3f".format(java.util.Locale.ROOT, len), "-i", video.absolutePath,
+                "-ss", "%.3f".format(java.util.Locale.ROOT, replayStart), "-t", "%.3f".format(java.util.Locale.ROOT, replayLen),
+                "-i", video.absolutePath,
+                "-filter_complex", graph.joinToString(";"), "-map", "[ov]", "-map", "[ca]",
+                *encodeArgs.toTypedArray(), out.absolutePath,
+            )
+            if (!ok) log("Clipper: ffmpeg failed rendering story ${out.name}")
+            return ok
+        } finally {
+            work.deleteRecursively()
+        }
     }
 
     // ---------- Claude Code CLI ----------
@@ -600,11 +801,41 @@ fun writeManualNote(video: File, reason: String, fix: String, folder: File = cli
     Telegram.notify("⚠ <b>No shorts</b> for <code>${Telegram.esc(video.name)}</code>\n${Telegram.esc(reason)}\nFix: ${Telegram.esc(fix)}")
 }
 
-/** captions.md: every clip's caption + keywords, for reading / copying by hand. */
-private fun writeCaptionsMd(dir: File, clips: List<ClipOut>) = File(dir, "captions.md").writeText(clips.joinToString("\n\n") {
-    "## ${it.file}\n**${it.title}** (${it.category}, ${it.score}/10, ${fmt(it.startSec)}–${fmt(it.endSec)}, ${it.framing})\n\n" +
-        "${it.caption}\n\n${it.keywords.joinToString(", ")}"
-} + "\n")
+/** captions.md: every clip's caption + keywords, for reading / copying by hand; Stories in their own section. */
+private fun writeCaptionsMd(dir: File, clips: List<ClipOut>) {
+    val (stories, reels) = clips.partition { it.isStory }
+    val text = reels.joinToString("\n\n") {
+        "## ${it.file}\n**${it.title}** (${it.category}, ${it.score}/10, ${fmt(it.startSec)}–${fmt(it.endSec)}, ${it.framing})\n\n" +
+            "${it.caption}\n\n${it.keywords.joinToString(", ")}"
+    } + if (stories.isEmpty()) "" else "\n\n# Instagram Stories\n\n" + stories.joinToString("\n\n") {
+        "## ${it.file}\n**${it.title}** (${it.category}, ${it.score}/10, ${fmt(it.startSec)}–${fmt(it.endSec)}, " +
+            "slow-mo at ${it.peakSec?.let(::fmt) ?: "?"}, ${it.framing})\n\nPrompt: ${it.prompt.ifEmpty { "(none)" }}\n\n${it.reason}"
+    }
+    File(dir, "captions.md").writeText(text + "\n")
+}
+
+/** A Story's reply prompt as it gets drawn: uppercase, only characters any bold font has, at most 28 long. */
+fun cleanPrompt(s: String) = s.uppercase().replace(Regex("[^A-Z0-9 ?!'\\-]"), " ").replace(Regex("\\s+"), " ").trim().take(28).trim()
+
+/** One line, or two balanced lines when it's longer than 14 characters (so it fits 1080 px at 118 px text). */
+private fun promptLines(prompt: String): List<String> {
+    val p = cleanPrompt(prompt)
+    if (p.isEmpty()) return emptyList()
+    if (p.length <= 14 || ' ' !in p) return listOf(p)
+    val cut = p.indices.filter { p[it] == ' ' }.minBy { kotlin.math.abs(it - p.length / 2) }
+    return listOf(p.substring(0, cut).trim(), p.substring(cut + 1).trim())
+}
+
+/** STORY_FONT, else Anton (Docker image), else a bold system font (DejaVu on Linux, Impact / Arial Bold on Windows). */
+private fun storyFont(): File? = listOfNotNull(
+    System.getenv("STORY_FONT")?.takeIf { it.isNotBlank() },
+    "/app/fonts/Anton-Regular.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "C:/Windows/Fonts/impact.ttf",
+    "C:/Windows/Fonts/arialbd.ttf",
+).map(::File).firstOrNull { it.isFile }
+
+private fun fmtSpeed(s: Double) = if (s == Math.floor(s)) "%.0f".format(s) else "%s".format(s).trimEnd('0')
 
 private fun fmt(sec: Long) = if (sec >= 3600) "%d:%02d:%02d".format(sec / 3600, sec % 3600 / 60, sec % 60)
 else "%d:%02d".format(sec / 60, sec % 60)
@@ -631,6 +862,9 @@ private fun slug(s: String) = s.lowercase().replace(Regex("[^a-z0-9]+"), "-").tr
 
 private fun run(vararg cmd: String): Boolean =
     ProcessBuilder(*cmd).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.INHERIT).start().waitFor() == 0
+
+private fun runIn(dir: File, vararg cmd: String): Boolean =
+    ProcessBuilder(*cmd).directory(dir).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.INHERIT).start().waitFor() == 0
 
 private fun runChecked(vararg cmd: String) = check(run(*cmd)) { "${cmd[0]} failed" }
 

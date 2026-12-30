@@ -29,6 +29,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf 
  && claude --version
 ENV DISABLE_AUTOUPDATER=1
 
+# Bold condensed font for the text burned into Instagram Stories (OFL licence)
+RUN mkdir -p /app/fonts \
+ && curl -fsSL -o /app/fonts/Anton-Regular.ttf https://github.com/google/fonts/raw/main/ofl/anton/Anton-Regular.ttf
+
 COPY --from=build /src/build/install/ps5-vod-fetcher /app
 
 ENV DOWNLOAD_DIR=/data/vods \
