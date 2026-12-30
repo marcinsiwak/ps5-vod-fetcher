@@ -303,7 +303,7 @@ fun command(args: Array<String>) {
     // New captions + keywords (current caption rules) for clips not posted yet: ps5-vod-fetcher recaption [clips folder...]
     // (no folder = every folder still in a posting queue). Moments, files and scores stay the same.
     if (args.firstOrNull() == "recaption") {
-        val platforms = listOfNotNull(Platform.INSTAGRAM, Platform.TIKTOK.takeIf { TikTok.fromEnv() != null })
+        val platforms = activePlatforms().filter { it.kind == KIND_REEL } // Stories have no caption
         val dirs = args.drop(1).map { File(it) }.ifEmpty {
             clipsDir().listFiles { f -> f.isDirectory && File(f, "clips.json").exists() && platforms.any { !File(f, it.doneFile).exists() } }
                 ?.sortedBy { it.name }.orEmpty()
@@ -473,6 +473,22 @@ fun command(args: Array<String>) {
         dirs.forEach { postFolder(st, File(it), all) }
         return
     }
+    // Post to the Facebook Page now: ps5-vod-fetcher fb post <clips folder> [more folders ...] [--all]
+    if (args.firstOrNull() == "fb") {
+        if (args.getOrNull(1) != "post") error("Usage: fb post <clips folder> [more folders ...] [--all]")
+        val all = "--all" in args
+        val dirs = args.drop(2).filter { it != "--all" }
+        if (dirs.isEmpty()) error("Usage: fb post <clips folder> [more folders ...] [--all]")
+        val fb = poster(Platform.FACEBOOK)
+        dirs.forEach { postFolder(fb, File(it), all) }
+        return
+    }
+    // Check the Facebook Page access: ps5-vod-fetcher fb-check
+    if (args.firstOrNull() == "fb-check") {
+        val fb = Facebook.fromEnv() ?: error("Set FB_PAGE_ID (and an EAA… IG_ACCESS_TOKEN) first (README → Facebook)")
+        fb.check().forEach(::log)
+        return
+    }
     // Upload a Story without publishing, to see what Instagram rejects: ps5-vod-fetcher story-test <video> [--safe|--mute]
     if (args.firstOrNull() == "story-test") {
         val ig = Instagram.fromEnv() ?: error("Set IG_ACCESS_TOKEN first")
@@ -507,7 +523,7 @@ fun command(args: Array<String>) {
         try { ig.testUpload(File(video), variant) } catch (e: Exception) { log("Instagram test: FAILED: ${e.message}") }
         return
     }
-    error("Unknown command '${args.first()}'. Use: list | rezoom [clips folder...] | restory [clips folder...] | recaption [clips folder...] | download <n|id|link> [--force] | clip-vod <n|id|link> [--max N] [--force] | clip [--max N] <video...> | post <clips folder...> [--all] | story post <clips folder...> [--all] | queue [clear | post [N|all]] [--ig|--story|--tiktok] | yt-login | yt-check | ig-check | ig-test <video> [--safe|--mute] | story-test <video> [--safe|--mute] | tiktok-login | tiktok-check | tiktok-test <video> [--safe] | tiktok post <clips folder...> [--all] | telegram-setup")
+    error("Unknown command '${args.first()}'. Use: list | rezoom [clips folder...] | restory [clips folder...] | recaption [clips folder...] | download <n|id|link> [--force] | clip-vod <n|id|link> [--max N] [--force] | clip [--max N] <video...> | post <clips folder...> [--all] | story post <clips folder...> [--all] | queue [clear | post [N|all]] [--ig|--story|--fb|--tiktok] | yt-login | yt-check | ig-check | ig-test <video> [--safe|--mute] | story-test <video> [--safe|--mute] | fb post <clips folder...> [--all] | fb-check | tiktok-login | tiktok-check | tiktok-test <video> [--safe] | tiktok post <clips folder...> [--all] | telegram-setup")
 }
 
 /** The configured poster for [p], or an error saying what to set. */
@@ -515,12 +531,14 @@ fun poster(p: Platform): Poster = when (p) {
     Platform.INSTAGRAM -> Instagram.fromEnv() ?: error("Set IG_ACCESS_TOKEN first")
     Platform.TIKTOK -> TikTok.fromEnv() ?: error("Set TIKTOK_CLIENT_KEY and TIKTOK_CLIENT_SECRET first (README → TikTok)")
     Platform.STORY -> Instagram.fromEnv()?.stories() ?: error("Set IG_ACCESS_TOKEN first")
+    Platform.FACEBOOK -> Facebook.fromEnv() ?: error("Set FB_PAGE_ID (and an EAA… IG_ACCESS_TOKEN) first (README → Facebook)")
 }
 
 /** Platforms that are set up, in the order `queue` shows them. Stories come with Instagram. */
 fun activePlatforms(): List<Platform> = listOfNotNull(
     Platform.INSTAGRAM,
     Platform.STORY.takeIf { Instagram.fromEnv() != null },
+    Platform.FACEBOOK.takeIf { Facebook.fromEnv() != null },
     Platform.TIKTOK.takeIf { TikTok.fromEnv() != null },
 )
 
@@ -551,6 +569,14 @@ fun service() {
         else -> "Instagram Stories: one Story at ${spc.times.joinToString(", ")} ${spc.zone}, from each VOD's s01_… story clips" +
             if (ClipConfig().storyMax <= 0) " (STORY_MAX=0: no new ones are made)" else ""
     })
+    val fb = Facebook.fromEnv()?.takeIf { f ->
+        f.usableToken.also { if (!it) log("⚠ Facebook OFF: FB_PAGE_ID is set, but IG_ACCESS_TOKEN is an Instagram-login (IGAA…) token; " +
+            "Facebook Reels need a Facebook-login (EAA…) one (README → Facebook)") }
+    }
+    val fpc = PostConfig.fromEnv(Platform.FACEBOOK)
+    if (fb != null) log(if (fpc.times.isEmpty()) "Facebook: scheduled posting OFF (FB_TIMES=off), post by hand with `fb post <folder>`"
+        else "Facebook: one Reel on Page ${fb.pageId} at ${fpc.times.joinToString(", ")} ${fpc.zone}, same clips as Instagram")
+    else if (System.getenv("FB_PAGE_ID").isNullOrBlank()) log("Facebook OFF (set FB_PAGE_ID to enable)")
     val tt = TikTok.fromEnv()
     val tpc = PostConfig.fromEnv(Platform.TIKTOK)
     log(when {
@@ -572,10 +598,12 @@ fun service() {
     val schedules = listOfNotNull(
         ig?.takeIf { pc.times.isNotEmpty() }?.let { Schedule(it, pc, ZonedDateTime.now(pc.zone)) },
         ig?.takeIf { spc.times.isNotEmpty() }?.let { Schedule(it.stories(), spc, ZonedDateTime.now(spc.zone)) },
+        fb?.takeIf { fpc.times.isNotEmpty() }?.let { Schedule(it, fpc, ZonedDateTime.now(fpc.zone)) },
         tt?.takeIf { tpc.times.isNotEmpty() }?.let { Schedule(it, tpc, ZonedDateTime.now(tpc.zone)) },
     )
     logQueue(Platform.INSTAGRAM, pc)
     if (ig != null) logQueue(Platform.STORY, spc)
+    if (fb != null) logQueue(Platform.FACEBOOK, fpc)
     if (tt != null) logQueue(Platform.TIKTOK, tpc)
 
     var nextFetch = if (cfg.runAt != null) nextAt(cfg.runAt, cfg.runZone) else ZonedDateTime.now(cfg.runZone)

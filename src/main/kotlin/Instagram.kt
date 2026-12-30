@@ -54,6 +54,11 @@ class Instagram(private val envToken: String, private val tokenFile: File) : Pos
     }
 
     private val fb = !envToken.startsWith("IG") // IGAA… = Instagram Login; EAA…/EAB… = Facebook Login
+    /** EAA… token: can also reach your Facebook Page (see [Facebook]). */
+    val facebookLogin get() = fb
+
+    /** The current (refreshed) token, also used by [Facebook] to get the Page's token. */
+    fun accessToken() = token()
     private val api = if (fb) FB_API else IG_API
     // Facebook tokens can only be renewed with the app's id + secret (optional; else extend it by hand every 60 days)
     private val fbAppId = System.getenv("FB_APP_ID")?.trim()?.takeIf { it.isNotEmpty() }

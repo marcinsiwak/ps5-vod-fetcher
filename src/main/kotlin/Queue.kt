@@ -37,6 +37,7 @@ enum class Platform(
     TIKTOK("TikTok", "tiktok.json", "TIKTOK_DONE.txt", "draft", "TIKTOK_TIMES", "--tiktok"),
     STORY("Instagram Story", "stories.json", "STORIES_DONE.txt", "Story", "STORY_TIMES", "--story",
         KIND_STORY, "10:00,15:00,19:30"),
+    FACEBOOK("Facebook", "fb_posted.json", "FB_DONE.txt", "Reel", "FB_TIMES", "--fb", KIND_REEL, "12:30,17:30,21:30"),
 }
 
 /** What happened to one post attempt. PAUSED = an account-side problem: not the clip's fault, stop for now. */
@@ -149,7 +150,11 @@ fun streamDate(dir: File, zone: ZoneId): LocalDate =
  * (all posted, given up, expired or deleted) get the platform's done-file and leave its queue for good.
  */
 fun postQueue(p: Platform, pc: PostConfig, now: ZonedDateTime = ZonedDateTime.now(pc.zone), finish: Boolean = false): List<QueueItem> {
-    val skip = if (p == Platform.TIKTOK) TikTokSkip.names() else emptySet()
+    val skip = when (p) {
+        Platform.TIKTOK -> TikTokSkip.names()
+        Platform.FACEBOOK -> FacebookSkip.names()
+        else -> emptySet()
+    }
     val dirs = clipsDir().listFiles { f ->
         f.isDirectory && File(f, "clips.json").exists() && !File(f, p.doneFile).exists() &&
             (pc.autoPost || File(f, APPROVED_MARKER).exists()) && f.name !in skip
@@ -211,6 +216,7 @@ fun manualPostCmd(p: Platform) = when (p) {
     Platform.INSTAGRAM -> "post"
     Platform.TIKTOK -> "tiktok post"
     Platform.STORY -> "story post"
+    Platform.FACEBOOK -> "fb post"
 }
 
 /** Posts the first clip in [poster]'s queue (one per posting time). */
@@ -246,7 +252,11 @@ fun isReady(poster: Poster): Boolean {
         poster.ready()
         true
     } catch (e: Exception) {
-        val fix = if (p == Platform.TIKTOK) "run tiktok-login" else "fix IG_ACCESS_TOKEN"
+        val fix = when (p) {
+            Platform.TIKTOK -> "run tiktok-login"
+            Platform.FACEBOOK -> "check IG_ACCESS_TOKEN / FB_PAGE_ID with fb-check"
+            else -> "fix IG_ACCESS_TOKEN"
+        }
         log("${p.label}: can't post, token problem ($fix): ${e.message}")
         TokenAlert.problem(p, "🔑 <b>${p.label}</b>: can't post, token problem ($fix).\n${Telegram.esc(e.message ?: "")}")
         false

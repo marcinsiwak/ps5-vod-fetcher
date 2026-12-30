@@ -217,6 +217,22 @@ Text stays out of the areas Instagram covers (top: progress bar and name, bottom
 - **Commands:** `story post <folder> [--all]`, `queue post --story`, `queue clear --story`, `story-test <file>` (uploads without publishing).
 - **Off:** `STORY_MAX=0` makes no new ones, `STORY_TIMES=off` stops posting them.
 
+## 8a2. Facebook Reels (automatic)
+The **same clips and the same text** as the Instagram Reels also go to your **Facebook Page** as Reels, from their **own queue**: one at each time in `FB_TIMES` (default `12:30,17:30,21:30`, half an hour after the Instagram ones). Same rules as Instagram: oldest VOD first, best clip first, expiry under 7/10, 3 attempts, re-encoded / muted fallback, 5 minutes apart.
+
+- **State:** `fb_posted.json` and `FB_DONE.txt` per folder, separate from Instagram's, so a clip can be on Instagram and still waiting for Facebook.
+- **Clips from before Facebook was set up are never posted there.** On first start every existing clips folder is listed in `state/fb_skip.txt`; remove a line to put a folder back, or post single clips with `fb post <folder>`.
+- **Commands:** `fb post <folder> [--all]`, `queue post --fb`, `queue clear --fb`, `fb-check`.
+- **Off:** leave `FB_PAGE_ID` empty. `FB_TIMES=off` = post by hand only.
+
+**One-time setup** (it uses the same `IG_ACCESS_TOKEN`, which has to be a Facebook-login token, `EAA…`, see the "system-user token" alternative in section 8):
+1. In **Meta Business Suite → Settings → Users → System users**, select the system user your token belongs to, **Assign assets → Pages**, pick your Page and allow **Content** (create content) and **Manage Page**.
+2. Generate the token again for that system user, with `pages_show_list`, `pages_read_engagement`, `pages_manage_posts` and `publish_video` on top of the Instagram permissions (a token keeps the permissions it was generated with). Paste it into `IG_ACCESS_TOKEN=`.
+3. Put your Page's id in `FB_PAGE_ID=` (Page → About → Page transparency, or the number in the Page's profile link) and restart.
+4. `docker exec vod-fetcher /app/bin/ps5-vod-fetcher fb-check` should print `Facebook Page OK: <name>` and `Permissions OK`. Then check that Instagram still works with `ig-check`.
+
+With an Instagram-login token (`IGAA…`) Facebook stays off and the log says why.
+
 ## 8b. TikTok drafts (semi-automatic)
 TikTok has its **own queue**, with the same rules as Instagram: oldest VOD first, best clip first, expiry for clips under 7/10. At each time in `TIKTOK_TIMES` (default `12:00,17:00,21:00`) the next clip is sent **to your TikTok inbox as a draft**. You get a Telegram message containing only its description (caption + keywords), ready to copy. Open TikTok → Inbox, paste the caption, pick a sound and publish.
 
@@ -274,9 +290,11 @@ docker exec -it vod-fetcher /app/bin/ps5-vod-fetcher <command>
 | Command | What it does |
 |---|---|
 | `queue` | Shows what will be posted when, for Instagram and (if set up) TikTok: posting time, score, clip, the caption line, and when each clip under 7/10 expires. |
-| `queue clear` | Drops everything waiting for Instagram, so only VODs clipped from now on get posted. Each cleared folder gets `POSTED.txt`; delete that file to put the folder back. Add `--story` or `--tiktok` to clear the Story or TikTok queue instead (`STORIES_DONE.txt` / `TIKTOK_DONE.txt`). |
-| `queue post [N\|all]` | Posts the next clip in the Instagram queue right now (or the next N, or all of them), in queue order and 5 minutes apart. The schedule then continues with what's left. Add `--story` for Stories or `--tiktok` to send TikTok drafts instead. |
+| `queue clear` | Drops everything waiting for Instagram, so only VODs clipped from now on get posted. Each cleared folder gets `POSTED.txt`; delete that file to put the folder back. Add `--story`, `--fb` or `--tiktok` to clear that queue instead (`STORIES_DONE.txt` / `FB_DONE.txt` / `TIKTOK_DONE.txt`). |
+| `queue post [N\|all]` | Posts the next clip in the Instagram queue right now (or the next N, or all of them), in queue order and 5 minutes apart. The schedule then continues with what's left. Add `--story` for Stories, `--fb` for Facebook or `--tiktok` to send TikTok drafts instead. |
 | `story post <folder> [--all]` | Posts that folder's next Story (best first), or all of them. |
+| `fb post <folder> [--all]` | Posts that folder's next clip as a Reel on your Facebook Page (best first), or all of them. |
+| `fb-check` | Checks the Facebook Page access: Page name and missing permissions. |
 | `story-test <file> [--safe\|--mute]` | Uploads a file as a Story and waits for Instagram to process it, without publishing. |
 
 **Instagram**
